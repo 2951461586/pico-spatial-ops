@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:name=".platform.SpatialOpsApplication"
+        android:allowBackup="true"
+        android:label="Spatial Agent Ops Room"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.SpatialApp">
+
+        <!--
+          PICO Spatial SDK entry point: the launch activity extends
+          SpatialLaunchActivity and the meta-data below declares the default
+          WindowContainer (id "Main", 1600x900) that PICO OS creates for it.
+          The matching DefaultWindowContainer { } is declared in Main.kt.
+        -->
+        <activity
+            android:name=".platform.LaunchActivity"
+            android:exported="true"
+            android:theme="@style/Theme.SpatialApp">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="pico.spatial.windowcontainer.id"
+                android:value="Main" />
+            <meta-data
+                android:name="pico.spatial.windowcontainer.defaultsize"
+                android:value="1600x900" />
+            <meta-data
+                android:name="pico.spatial.windowcontainer.resizetype"
+                android:value="0" />
+            <!-- TODO(verify): windowcontainer.style (Form.Planar) value is set
+                 from the Spatial Plugin template; add it here if the
+                 emulator does not default the container to Planar. -->
+        </activity>
+    </application>
+</manifest>

@@ -1,0 +1,35 @@
+[versions]
+agp = "8.13.2"
+kotlin = "2.1.20"
+# PICO Spatial SDK BOM. 6.2.8 is the version the official API reference and
+# tutorials are compile-checked against; bump together with the emulator.
+picoSpatial = "6.2.8"
+composeBom = "2024.12.01"
+activityCompose = "1.9.3"
+junit = "4.13.2"
+
+[libraries]
+# PICO Spatial SDK, versions managed by the BOM.
+# TODO(verify-on-first-build): artifact names below follow the SDK module
+# names (core, ui:platform, ui:foundation, ui:design). If Gradle cannot
+# resolve one, check the exact artifactId in the PICO developer console /
+# Spatial Plugin template and adjust here only.
+pico-spatial-bom = { group = "com.pico.spatial", name = "bom", version.ref = "picoSpatial" }
+pico-spatial-core = { group = "com.pico.spatial", name = "core" }
+pico-spatial-ui-platform = { group = "com.pico.spatial", name = "ui-platform" }
+pico-spatial-ui-foundation = { group = "com.pico.spatial", name = "ui-foundation" }
+pico-spatial-ui-design = { group = "com.pico.spatial", name = "ui-design" }
+
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-compose-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
+androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
+androidx-compose-foundation = { group = "androidx.compose.foundation", name = "foundation" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version = "1.9.0" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

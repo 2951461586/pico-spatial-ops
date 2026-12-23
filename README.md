@@ -1,0 +1,115 @@
+# Spatial Agent Ops Room
+
+A multi-window spatial operations room for AI agent fleets, built with
+Kotlin and the **PICO Spatial SDK** for PICO OS 6 (Track A: Android/Kotlin,
+PICO Space Program — Build with AI).
+
+Instead of alt-tabbing between an agent dashboard, a quota page and a log
+tail, the operator stands in Shared Space with three planar windows
+arranged around them, all rendering one shared fleet state:
+
+| Window | What it shows |
+| --- | --- |
+| **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console that routes a task and explains the decision |
+| **Quota wall** | API credit pools ranked by forecast urgency: days to exhaustion, whether each pool survives to its reset, safety score |
+| **Incident stream** | The raw log firehose collapsed by fingerprinting into scored incidents, worst first |
+
+## Why spatial
+
+Fleet operations is a peripheral-vision job: the quota wall should be
+glanceable while you work the agent board, and a critical incident should
+be visible without stealing focus from either. Three persistent windows
+that never disagree (one shared `OpsStore`) is exactly what a flat
+dashboard with tabs cannot do.
+
+## Architecture
+
+```
+app/src/main/java/com/lizi/spatialops/
+  Main.kt                  Spatial layout: DefaultWindowContainer + 2 WindowContainers
+  platform/
+    SpatialOpsApplication  Application.launch { mainApp(store) }
+    LaunchActivity         extends SpatialLaunchActivity (manifest-declared window)
+  ui/OpsWindows.kt         Compose surfaces for the three windows
+  domain/                  Pure Kotlin, no Android/SDK imports, JVM-tested
+    Models.kt              AgentNode, QuotaPool, LogEvent, OpsTask, OpsSnapshot
+    QuotaEngine.kt         Exhaustion forecasts, health, urgency ranking, what-if burn
+    LogTriage.kt           Fingerprint -> cluster -> score -> escalate
+    AgentRouter.kt         Capability/slot/quota-legal routing with reasons
+    OpsStore.kt            Deterministic seeded fleet simulation (shared clock)
+    SeedData.kt            Synthetic demo fleet (labelled sample data)
+app/src/test/...           JUnit tests for the whole domain layer
+```
+
+Design rule: **decisions live in pure Kotlin, windows only render.**
+Quota forecasts, log triage and routing are deterministic functions with
+unit tests, so behaviour can be verified without a headset. The router is
+also the seam where a frontier model plugs in as dispatcher: it already
+returns a scored decision with human-readable reasons, which is the shape
+a model explanation would take.
+
+## PICO Spatial SDK usage
+
+Verified against the official developer documentation
+(developer.picoxr.com, SDK 6.2.8 API reference and spatial tutorial):
+
+- `Application.launch { }` DSL entry point
+  (`com.pico.spatial.ui.foundation.dsl.launch`)
+- `DefaultWindowContainer { }` + `WindowContainer(id, form = Form.Planar) { }`
+  for the three windows
+- `SpatialLaunchActivity`
+  (`com.pico.spatial.ui.platform.stub`) as the launch stub
+- Manifest meta-data `pico.spatial.windowcontainer.id` /
+  `.defaultsize` / `.resizetype`, theme `@style/Theme.SpatialApp`
+- Dependencies via the `com.pico.spatial:bom:6.2.8` platform
+  (`core`, `ui-platform`, `ui-foundation`, `ui-design`) from the
+  Volcengine Maven repository configured in `settings.gradle.kts`
+
+### Not yet verified (first-build checklist)
+
+This project was authored on a machine without a JDK/Android SDK, so it
+has **not been compiled or run in the PICO Emulator yet**. On first open
+in Android Studio, verify:
+
+1. PICO artifact names in `gradle/libs.versions.toml` resolve
+   (marked `TODO(verify-on-first-build)` there).
+2. `gradle-wrapper.jar` generation (Android Studio creates it on open).
+3. Whether the manifest needs `pico.spatial.windowcontainer.style`
+   for the Planar form (TODO in `AndroidManifest.xml`).
+4. Emulator rendering of all three windows and the shared clock.
+
+## Build and run
+
+Requirements: Windows 10/11 or macOS, JDK 17, Android Studio 2025.1.x+,
+PICO Spatial Plugin + PICO Emulator (PICO OS 6), Android SDK platform 35.
+
+```powershell
+# Open the folder in Android Studio (provisions the Gradle wrapper), then:
+.\gradlew.bat :app:testDebugUnitTest   # domain unit tests, no device needed
+.\gradlew.bat :app:assembleDebug       # build the APK
+# Install/run on the PICO Emulator from Android Studio's device picker.
+```
+
+## Demo data
+
+All agents, balances and logs are synthetic seed data
+(`domain/SeedData.kt`) so the room is alive on first launch, including one
+quota pool forecast to die before its reset. Replacing the seed with a
+real telemetry feed only means producing `OpsSnapshot`s from that feed;
+no UI or domain changes are needed.
+
+## AI tools disclosure
+
+Built with an AI coding agent (Muse) writing the Kotlin/Compose code and
+tests, per the program's agentic-workflow encouragement. Architecture,
+quota/triage/routing logic and this README were produced in that
+workflow; PICO API usage was checked against the official
+developer.picoxr.com documentation rather than generated from memory.
+
+## Status
+
+- [x] Domain layer + unit tests (quota, triage, routing, simulation)
+- [x] Three-window spatial layout on the PICO Spatial SDK DSL
+- [ ] First compile in Android Studio + PICO Spatial Plugin
+- [ ] PICO Emulator verification and demo recording
+- [ ] Real telemetry source behind `OpsSnapshot`

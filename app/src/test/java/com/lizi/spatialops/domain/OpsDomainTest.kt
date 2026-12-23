@@ -1,0 +1,182 @@
+package com.lizi.spatialops.domain
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class QuotaEngineTest {
+
+    private fun pool(
+        used: Long,
+        total: Long = 1_000_000,
+        burn: Double = 100_000.0,
+        resetsInDays: Int? = 20,
+    ) = QuotaPool("p", "Provider", "tokens", total, used, burn, resetsInDays)
+
+    @Test
+    fun `exhausted pool is flagged with zero safety`() {
+        val forecast = QuotaEngine.forecast(pool(used = 1_000_000))
+        assertEquals(QuotaEngine.Health.EXHAUSTED, forecast.health)
+        assertEquals(0, forecast.safetyScore)
+        assertFalse(forecast.survivesToReset)
+    }
+
+    @Test
+    fun `pool that dies before reset is at risk`() {
+        // 100k left, burning 100k/day, reset in 20 days -> dies tomorrow.
+        val forecast = QuotaEngine.forecast(pool(used = 900_000))
+        assertEquals(1.0, forecast.daysUntilExhaustion, 0.001)
+        assertFalse(forecast.survivesToReset)
+        assertEquals(QuotaEngine.Health.AT_RISK, forecast.health)
+    }
+
+    @Test
+    fun `idle pool never exhausts`() {
+        val forecast = QuotaEngine.forecast(pool(used = 10_000, burn = 0.0))
+        assertTrue(forecast.daysUntilExhaustion.isInfinite())
+        assertTrue(forecast.survivesToReset)
+        assertEquals(QuotaEngine.Health.HEALTHY, forecast.health)
+    }
+
+    @Test
+    fun `urgency ranking puts the dying pool first`() {
+        val ranked = QuotaEngine.rankByUrgency(
+            listOf(pool(used = 100_000), pool(used = 950_000), pool(used = 500_000))
+        )
+        assertEquals(950_000L, ranked.first().pool.usedUnits)
+        assertEquals(100_000L, ranked.last().pool.usedUnits)
+    }
+
+    @Test
+    fun `canAfford keeps a reserve`() {
+        val p = pool(used = 900_000) // 100k left, 5% reserve = 50k
+        assertTrue(QuotaEngine.canAfford(p, 40_000))
+        assertFalse(QuotaEngine.canAfford(p, 60_000))
+    }
+
+    @Test
+    fun `extra burn pulls exhaustion earlier`() {
+        val p = pool(used = 0, burn = 50_000.0) // 20 days at current burn
+        // Doubling burn halves lifetime: 10 days earlier.
+        assertEquals(10, QuotaEngine.exhaustionShiftDays(p, 50_000.0))
+        assertEquals(0, QuotaEngine.exhaustionShiftDays(p, 0.0))
+    }
+}
+
+class LogTriageTest {
+
+    private fun log(id: Long, minute: Long, agent: String, sev: Severity, msg: String) =
+        LogEvent(id, minute, agent, sev, msg)
+
+    @Test
+    fun `fingerprint strips volatile numbers and ids`() {
+        assertEquals(
+            LogTriage.fingerprint("provider timeout after 30000ms on attempt 1"),
+            LogTriage.fingerprint("provider timeout after 51200ms on attempt 3"),
+        )
+    }
+
+    @Test
+    fun `repeats collapse into one incident`() {
+        val events = listOf(
+            log(1, 100, "a", Severity.ERROR, "provider timeout after 30000ms"),
+            log(2, 101, "b", Severity.ERROR, "provider timeout after 41000ms"),
+            log(3, 102, "a", Severity.INFO, "task done in 12s"),
+        )
+        val incidents = LogTriage.triage(events, nowMinute = 103)
+        assertEquals(2, incidents.size)
+        val timeout = incidents.first()
+        assertEquals(2, timeout.count)
+        assertEquals(setOf("a", "b"), timeout.sources)
+        assertEquals(Severity.ERROR, timeout.worstSeverity)
+    }
+
+    @Test
+    fun `critical recent incident escalates, stale info does not`() {
+        val events = listOf(
+            log(1, 10, "a", Severity.INFO, "digest published"),
+            log(2, 99, "ops", Severity.CRITICAL, "quota pool x forecast exhaustion before reset"),
+        )
+        val escalations = LogTriage.escalations(events, nowMinute = 100)
+        assertEquals(1, escalations.size)
+        assertEquals(Severity.CRITICAL, escalations.first().worstSeverity)
+    }
+
+    @Test
+    fun `empty stream triages to nothing`() {
+        assertTrue(LogTriage.triage(emptyList(), nowMinute = 0).isEmpty())
+    }
+}
+
+class AgentRouterTest {
+
+    private fun snapshot(): OpsSnapshot = SeedData.initialSnapshot()
+
+    @Test
+    fun `code task routes to a free capable agent, never the offline one`() {
+        val task = OpsTask("t1", "review", Capability.CODE, estimatedUnits = 10_000)
+        val decision = AgentRouter.route(task, snapshot())
+        assertNotNull(decision.agent)
+        assertTrue(decision.agent!!.id != "coder-3")
+        assertTrue(Capability.CODE in decision.agent!!.capabilities)
+        assertTrue(decision.reasons.isNotEmpty())
+    }
+
+    @Test
+    fun `media task can use the degraded studio but pays the penalty`() {
+        val task = OpsTask("t2", "render", Capability.MEDIA, estimatedUnits = 100)
+        val decision = AgentRouter.route(task, snapshot())
+        assertEquals("studio-1", decision.agent?.id)
+        assertTrue(decision.reasons.any { it.contains("degraded") })
+    }
+
+    @Test
+    fun `task nobody can afford routes nowhere with a reason`() {
+        val task = OpsTask("t3", "huge", Capability.CODE, estimatedUnits = 999_000_000)
+        val decision = AgentRouter.route(task, snapshot())
+        assertNull(decision.agent)
+        assertTrue(decision.reasons.isNotEmpty())
+    }
+
+    @Test
+    fun `batch routing reserves slots`() {
+        // coder-1 has 1 free slot, coder-2 has 2, coder-3 is offline:
+        // at most 3 code tasks can be placed from one batch.
+        val tasks = (1..5).map {
+            OpsTask("b$it", "batch $it", Capability.CODE, estimatedUnits = 1_000, priority = it)
+        }
+        val decisions = AgentRouter.routeBatch(tasks, snapshot())
+        assertEquals(3, decisions.count { it.agent != null })
+        assertEquals(2, decisions.count { it.agent == null })
+    }
+}
+
+class OpsStoreTest {
+
+    @Test
+    fun `same seed reproduces the same room history`() {
+        val a = OpsStore(seed = 7)
+        val b = OpsStore(seed = 7)
+        repeat(30) { a.advance(); b.advance() }
+        assertEquals(a.snapshot, b.snapshot)
+    }
+
+    @Test
+    fun `quota never overdraws and logs stay capped`() {
+        val store = OpsStore(seed = 3)
+        repeat(500) { store.advance() }
+        assertTrue(store.snapshot.quotas.all { it.usedUnits <= it.totalUnits })
+        assertTrue(store.snapshot.logs.size <= OpsStore.MAX_LOG_LINES)
+        assertEquals(500L, store.snapshot.tick)
+    }
+
+    @Test
+    fun `seed fleet has a dying pool for the demo narrative`() {
+        val forecasts = QuotaEngine.rankByUrgency(SeedData.initialSnapshot().quotas)
+        assertEquals("frontier-b", forecasts.first().pool.id)
+        assertFalse(forecasts.first().survivesToReset)
+    }
+}

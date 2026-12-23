@@ -1,0 +1,315 @@
+package com.lizi.spatialops.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.lizi.spatialops.domain.AgentNode
+import com.lizi.spatialops.domain.AgentRouter
+import com.lizi.spatialops.domain.AgentStatus
+import com.lizi.spatialops.domain.Capability
+import com.lizi.spatialops.domain.LogTriage
+import com.lizi.spatialops.domain.OpsSnapshot
+import com.lizi.spatialops.domain.OpsStore
+import com.lizi.spatialops.domain.OpsTask
+import com.lizi.spatialops.domain.QuotaEngine
+import com.lizi.spatialops.domain.Severity
+import kotlinx.coroutines.delay
+
+/**
+ * The three spatial windows. Each is a plain Compose surface hosted by a
+ * PICO WindowContainer (declared in Main.kt); they share one [OpsStore] so
+ * every window renders the same snapshot of the fleet.
+ *
+ * Only the default window runs the simulation clock; the quota and log
+ * windows are read-only views, which keeps tick ownership obvious.
+ */
+
+private val Ink = Color(0xFF10141C)
+private val Panel = Color(0xFF1B2230)
+private val Accent = Color(0xFF4CC9F0)
+private val Good = Color(0xFF51CF66)
+private val Warn = Color(0xFFFFC94D)
+private val Bad = Color(0xFFFF6B6B)
+private val Muted = Color(0xFF9AA7BD)
+
+@Composable
+private fun WindowScaffold(title: String, subtitle: String, content: @Composable () -> Unit) {
+    MaterialTheme {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Ink)
+                .padding(24.dp),
+        ) {
+            Text(title, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+            Text(subtitle, color = Muted, fontSize = 16.sp)
+            Spacer(Modifier.height(16.dp))
+            content()
+        }
+    }
+}
+
+private fun statusColor(status: AgentStatus): Color = when (status) {
+    AgentStatus.ONLINE -> Good
+    AgentStatus.BUSY -> Accent
+    AgentStatus.DEGRADED -> Warn
+    AgentStatus.OFFLINE -> Bad
+}
+
+private fun severityColor(severity: Severity): Color = when (severity) {
+    Severity.INFO -> Muted
+    Severity.WARN -> Warn
+    Severity.ERROR -> Bad
+    Severity.CRITICAL -> Color(0xFFFF2E63)
+}
+
+/** Default window: the agent board plus the dispatch console. */
+@Composable
+fun AgentBoardWindow(store: OpsStore) {
+    var snapshot by remember { mutableStateOf(store.snapshot) }
+    var running by remember { mutableStateOf(true) }
+    var lastDecision by remember { mutableStateOf<AgentRouter.Decision?>(null) }
+
+    LaunchedEffect(running) {
+        while (running) {
+            delay(2_000)
+            snapshot = store.advance()
+        }
+    }
+
+    WindowScaffold(
+        title = "Spatial Agent Ops Room",
+        subtitle = "Tick ${snapshot.tick} · ${snapshot.agents.count { it.status != AgentStatus.OFFLINE }} agents up · " +
+            "${snapshot.agents.sumOf { it.runningTasks }} tasks running",
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(onClick = { running = !running }) {
+                Text(if (running) "Pause clock" else "Resume clock")
+            }
+            Button(onClick = {
+                val task = OpsTask(
+                    id = "dispatch-${snapshot.tick}",
+                    title = "Code review sweep",
+                    capability = Capability.CODE,
+                    estimatedUnits = 120_000,
+                    priority = 5,
+                )
+                lastDecision = AgentRouter.route(task, snapshot)
+            }) { Text("Dispatch code task") }
+            Button(onClick = { snapshot = store.advance() }) { Text("Step +1 min") }
+        }
+        lastDecision?.let { decision ->
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = if (decision.agent == null) {
+                    "Router: no legal agent (${decision.reasons.joinToString()})"
+                } else {
+                    "Router -> ${decision.agent.displayName} " +
+                        "(score ${"%.1f".format(decision.score)}: ${decision.reasons.joinToString(" · ")})"
+                },
+                color = Accent,
+                fontSize = 16.sp,
+            )
+        }
+        Spacer(Modifier.height(14.dp))
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(snapshot.agents) { agent -> AgentCard(agent, snapshot) }
+        }
+    }
+}
+
+@Composable
+private fun AgentCard(agent: AgentNode, snapshot: OpsSnapshot) {
+    val pool = snapshot.quota(agent.quotaPoolId)
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Panel),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .width(14.dp)
+                        .height(14.dp)
+                        .background(statusColor(agent.status), RoundedCornerShape(7.dp)),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "${agent.displayName} · ${agent.model}",
+                    color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.weight(1f))
+                Text(agent.status.name, color = statusColor(agent.status), fontSize = 15.sp)
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "capabilities ${agent.capabilities.joinToString { it.name.lowercase() }} · " +
+                    "load ${agent.runningTasks}/${agent.maxConcurrency} · " +
+                    "median ${agent.medianLatencySec}s · success ${(agent.successRate * 100).toInt()}%",
+                color = Muted, fontSize = 15.sp,
+            )
+            if (pool != null) {
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { pool.usedRatio.toFloat() },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = if (pool.usedRatio > 0.85) Bad else Accent,
+                    trackColor = Ink,
+                )
+                Text(
+                    "${pool.provider}: ${pool.remainingUnits} ${pool.unit} left",
+                    color = Muted, fontSize = 14.sp,
+                )
+            }
+        }
+    }
+}
+
+/** Second window: quota pools ranked by urgency. */
+@Composable
+fun QuotaWindow(store: OpsStore) {
+    // Re-read on a slow cadence; the default window owns the clock.
+    var snapshot by remember { mutableStateOf(store.snapshot) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2_000)
+            snapshot = store.snapshot
+        }
+    }
+    val forecasts = QuotaEngine.rankByUrgency(snapshot.quotas)
+    WindowScaffold(
+        title = "Quota Wall",
+        subtitle = "Most urgent pool first · forecast at current burn rate",
+    ) {
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(forecasts) { forecast ->
+                val pool = forecast.pool
+                val color = when (forecast.health) {
+                    QuotaEngine.Health.HEALTHY -> Good
+                    QuotaEngine.Health.WATCH -> Warn
+                    QuotaEngine.Health.AT_RISK, QuotaEngine.Health.EXHAUSTED -> Bad
+                }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Panel),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row {
+                            Text(
+                                pool.provider, color = Color.White,
+                                fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                "${forecast.health.name} · safety ${forecast.safetyScore}",
+                                color = color, fontSize = 15.sp,
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { pool.usedRatio.toFloat() },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = color,
+                            trackColor = Ink,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        val daysText = if (forecast.daysUntilExhaustion.isInfinite()) {
+                            "no burn"
+                        } else {
+                            "${"%.1f".format(forecast.daysUntilExhaustion)} days to exhaustion"
+                        }
+                        Text(
+                            "${pool.usedUnits} / ${pool.totalUnits} ${pool.unit} used · $daysText" +
+                                (pool.resetsInDays?.let {
+                                    " · resets in ${it}d · " +
+                                        if (forecast.survivesToReset) "survives to reset" else "DIES BEFORE RESET"
+                                } ?: " · pay as you go"),
+                            color = Muted, fontSize = 15.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Third window: triaged incidents instead of a raw log firehose. */
+@Composable
+fun LogWindow(store: OpsStore) {
+    var snapshot by remember { mutableStateOf(store.snapshot) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2_000)
+            snapshot = store.snapshot
+        }
+    }
+    val incidents = LogTriage.triage(snapshot.logs, store.nowMinute)
+    val escalations = incidents.count { it.score >= 60 }
+    WindowScaffold(
+        title = "Incident Stream",
+        subtitle = "${snapshot.logs.size} log lines collapsed to ${incidents.size} incidents · " +
+            "$escalations need attention",
+    ) {
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(incidents) { incident ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Panel),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row {
+                            Text(
+                                incident.worstSeverity.name,
+                                color = severityColor(incident.worstSeverity),
+                                fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "x${incident.count} · score ${incident.score} · " +
+                                    incident.sources.joinToString(),
+                                color = Muted, fontSize = 14.sp,
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            incident.representative.message,
+                            color = Color.White, fontSize = 17.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
