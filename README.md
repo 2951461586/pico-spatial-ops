@@ -11,7 +11,7 @@ arranged around them, all rendering one shared fleet state:
 | Window | What it shows |
 | --- | --- |
 | **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console that routes a task and explains the decision |
-| **Quota wall** | API credit pools ranked by forecast urgency: days to exhaustion, whether each pool survives to its reset, safety score |
+| **Quota wall** | API credit pools ranked by forecast urgency: exhaustion countdown, warning/critical alert thresholds (≥80%/≥95% used or <3d/<1d left) with reasons, whether each pool survives to its reset, safety score |
 | **Incident stream** | The raw log firehose collapsed by fingerprinting into scored incidents, worst first |
 
 ## Why spatial
@@ -33,7 +33,7 @@ app/src/main/java/com/lizi/spatialops/
   ui/OpsWindows.kt         Compose surfaces for the three windows
   domain/                  Pure Kotlin, no Android/SDK imports, JVM-tested
     Models.kt              AgentNode, QuotaPool, LogEvent, OpsTask, OpsSnapshot
-    QuotaEngine.kt         Exhaustion forecasts, health, urgency ranking, what-if burn
+    QuotaEngine.kt         Exhaustion forecasts, alert thresholds, countdown, urgency ranking, what-if burn
     LogTriage.kt           Fingerprint -> cluster -> score -> escalate
     AgentRouter.kt         Capability/slot/quota-legal routing with reasons
     OpsStore.kt            Deterministic seeded fleet simulation (shared clock)

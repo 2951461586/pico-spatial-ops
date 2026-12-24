@@ -207,9 +207,13 @@ fun QuotaWindow(store: OpsStore) {
         }
     }
     val forecasts = QuotaEngine.rankByUrgency(snapshot.quotas)
+    val alertsByPool = QuotaEngine.alerts(snapshot.quotas).associateBy { it.poolId }
+    val criticalCount = alertsByPool.values.count { it.level == QuotaEngine.AlertLevel.CRITICAL }
+    val warningCount = alertsByPool.values.count { it.level == QuotaEngine.AlertLevel.WARNING }
     WindowScaffold(
         title = "Quota Wall",
-        subtitle = "Most urgent pool first · forecast at current burn rate",
+        subtitle = "$criticalCount critical · $warningCount warning · most urgent pool first · " +
+            "forecast at current burn rate",
     ) {
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(forecasts) { forecast ->
@@ -244,18 +248,30 @@ fun QuotaWindow(store: OpsStore) {
                             trackColor = Ink,
                         )
                         Spacer(Modifier.height(6.dp))
-                        val daysText = if (forecast.daysUntilExhaustion.isInfinite()) {
-                            "no burn"
-                        } else {
-                            "${"%.1f".format(forecast.daysUntilExhaustion)} days to exhaustion"
+                        // Countdown is the glanceable number; the alert line
+                        // below it says which threshold tripped and why.
+                        Text(
+                            QuotaEngine.countdownLabel(forecast),
+                            color = color, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+                        )
+                        alertsByPool[pool.id]?.let { alert ->
+                            Text(
+                                "${alert.level.name}: ${alert.reasons.joinToString(" · ")}",
+                                color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) Bad else Warn,
+                                fontSize = 15.sp,
+                            )
                         }
                         Text(
-                            "${pool.usedUnits} / ${pool.totalUnits} ${pool.unit} used · $daysText" +
+                            "${pool.usedUnits} / ${pool.totalUnits} ${pool.unit} used" +
                                 (pool.resetsInDays?.let {
                                     " · resets in ${it}d · " +
                                         if (forecast.survivesToReset) "survives to reset" else "DIES BEFORE RESET"
                                 } ?: " · pay as you go"),
                             color = Muted, fontSize = 15.sp,
+                        )
+                        Text(
+                            "alerts: warning ≥80% used or <3d left · critical ≥95% used or <1d left",
+                            color = Muted, fontSize = 13.sp,
                         )
                     }
                 }

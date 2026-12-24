@@ -3,6 +3,7 @@ package com.lizi.spatialops.domain
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToLong
 
 /**
  * Quota forecasting for the quota window.
@@ -73,6 +74,116 @@ object QuotaEngine {
         val after = pool.remainingUnits / (pool.burnPerDay + extraUnitsPerDay)
         if (before.isInfinite()) return ceil(after).toInt().coerceAtLeast(0)
         return max(0, ceil(before - after).toInt())
+    }
+
+    /** Alert severity for one pool, worst last so levels compare directly. */
+    enum class AlertLevel { NONE, WARNING, CRITICAL }
+
+    /**
+     * Operator-tunable alert thresholds. A pool warns when either signal
+     * crosses its warning line and goes critical at the tighter line, so a
+     * nearly-full slow pool and a half-full fast-burning pool both surface.
+     */
+    data class AlertThresholds(
+        val warningUsedRatio: Double = 0.80,
+        val criticalUsedRatio: Double = 0.95,
+        val warningDaysLeft: Double = 3.0,
+        val criticalDaysLeft: Double = 1.0,
+    ) {
+        init {
+            require(warningUsedRatio in 0.0..1.0 && criticalUsedRatio in 0.0..1.0) {
+                "used-ratio thresholds must be within 0.0..1.0"
+            }
+            require(warningUsedRatio < criticalUsedRatio) {
+                "warning used ratio must be below the critical used ratio"
+            }
+            require(criticalDaysLeft > 0.0 && warningDaysLeft > criticalDaysLeft) {
+                "warning days-left must exceed critical days-left, both positive"
+            }
+        }
+    }
+
+    /** One pool's alert verdict plus the human-readable reasons behind it. */
+    data class QuotaAlert(
+        val poolId: String,
+        val level: AlertLevel,
+        val reasons: List<String>,
+    )
+
+    /**
+     * Evaluate [pool] against [thresholds]. Exhaustion is always critical;
+     * dying before the reset day is at least a warning even when neither
+     * threshold has tripped yet, because the fix (move work) is the same.
+     */
+    fun alert(pool: QuotaPool, thresholds: AlertThresholds = AlertThresholds()): QuotaAlert {
+        val forecast = forecast(pool)
+        if (forecast.health == Health.EXHAUSTED) {
+            return QuotaAlert(pool.id, AlertLevel.CRITICAL, listOf("pool exhausted"))
+        }
+        var level = AlertLevel.NONE
+        val reasons = mutableListOf<String>()
+        fun raise(to: AlertLevel, reason: String) {
+            if (to > level) level = to
+            reasons += reason
+        }
+        val usedPercent = (pool.usedRatio * 100).toInt()
+        when {
+            pool.usedRatio >= thresholds.criticalUsedRatio -> raise(
+                AlertLevel.CRITICAL,
+                "$usedPercent% used (critical at ${(thresholds.criticalUsedRatio * 100).toInt()}%)",
+            )
+            pool.usedRatio >= thresholds.warningUsedRatio -> raise(
+                AlertLevel.WARNING,
+                "$usedPercent% used (warning at ${(thresholds.warningUsedRatio * 100).toInt()}%)",
+            )
+        }
+        val days = forecast.daysUntilExhaustion
+        if (days.isFinite()) {
+            when {
+                days < thresholds.criticalDaysLeft -> raise(
+                    AlertLevel.CRITICAL,
+                    "exhausts in ${"%.1f".format(days)}d (critical under ${thresholds.criticalDaysLeft}d)",
+                )
+                days < thresholds.warningDaysLeft -> raise(
+                    AlertLevel.WARNING,
+                    "exhausts in ${"%.1f".format(days)}d (warning under ${thresholds.warningDaysLeft}d)",
+                )
+            }
+        }
+        val reset = pool.resetsInDays
+        if (reset != null && !forecast.survivesToReset) {
+            raise(AlertLevel.WARNING, "dies before reset in ${reset}d")
+        }
+        return QuotaAlert(pool.id, level, reasons)
+    }
+
+    /** Only the pools that need attention, critical first. */
+    fun alerts(
+        pools: List<QuotaPool>,
+        thresholds: AlertThresholds = AlertThresholds(),
+    ): List<QuotaAlert> = pools.map { alert(it, thresholds) }
+        .filter { it.level != AlertLevel.NONE }
+        .sortedByDescending { it.level }
+
+    /**
+     * Glanceable exhaustion countdown for a quota card, e.g. "2d 6h to
+     * exhaustion". Pure formatting of [Forecast.daysUntilExhaustion] so the
+     * wording is unit-tested instead of living in the Compose surface.
+     */
+    fun countdownLabel(forecast: Forecast): String {
+        if (forecast.health == Health.EXHAUSTED) return "exhausted now"
+        val days = forecast.daysUntilExhaustion
+        if (days.isInfinite()) return "no burn — no exhaustion forecast"
+        val totalMinutes = (days * 24 * 60).roundToLong()
+        if (totalMinutes <= 0L) return "under 1m to exhaustion"
+        val d = totalMinutes / (24 * 60)
+        val h = (totalMinutes % (24 * 60)) / 60
+        val m = totalMinutes % 60
+        return when {
+            d > 0 -> "${d}d ${h}h to exhaustion"
+            h > 0 -> "${h}h ${m}m to exhaustion"
+            else -> "${m}m to exhaustion"
+        }
     }
 
     /** Can this pool absorb a one-off task without dropping below reserve? */

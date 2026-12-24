@@ -64,6 +64,89 @@ class QuotaEngineTest {
         assertEquals(10, QuotaEngine.exhaustionShiftDays(p, 50_000.0))
         assertEquals(0, QuotaEngine.exhaustionShiftDays(p, 0.0))
     }
+
+    @Test
+    fun `healthy pool raises no alert`() {
+        // 10% used, 9 days left, reset in 5 days: no threshold trips.
+        val alert = QuotaEngine.alert(pool(used = 100_000, resetsInDays = 5))
+        assertEquals(QuotaEngine.AlertLevel.NONE, alert.level)
+        assertTrue(alert.reasons.isEmpty())
+    }
+
+    @Test
+    fun `used ratio crosses warning then critical thresholds`() {
+        // Slow burn keeps the days-left signal quiet; only the ratio speaks.
+        val warning = QuotaEngine.alert(pool(used = 850_000, burn = 1_000.0, resetsInDays = null))
+        assertEquals(QuotaEngine.AlertLevel.WARNING, warning.level)
+        assertTrue(warning.reasons.any { it.contains("85% used") })
+        val critical = QuotaEngine.alert(pool(used = 960_000, burn = 1_000.0, resetsInDays = null))
+        assertEquals(QuotaEngine.AlertLevel.CRITICAL, critical.level)
+    }
+
+    @Test
+    fun `fast burn alerts on days left even at low usage`() {
+        // Half used but burning 400k/day: 1.25 days left, reset far away.
+        val alert = QuotaEngine.alert(pool(used = 500_000, burn = 400_000.0, resetsInDays = 20))
+        assertEquals(QuotaEngine.AlertLevel.WARNING, alert.level)
+        assertTrue(alert.reasons.any { it.contains("dies before reset") })
+        // Under one day left is critical regardless of the ratio.
+        val critical = QuotaEngine.alert(pool(used = 500_000, burn = 900_000.0, resetsInDays = null))
+        assertEquals(QuotaEngine.AlertLevel.CRITICAL, critical.level)
+    }
+
+    @Test
+    fun `exhausted pool is a critical alert and custom thresholds apply`() {
+        assertEquals(
+            QuotaEngine.AlertLevel.CRITICAL,
+            QuotaEngine.alert(pool(used = 1_000_000)).level,
+        )
+        val strict = QuotaEngine.AlertThresholds(warningUsedRatio = 0.50, criticalUsedRatio = 0.75)
+        val alert = QuotaEngine.alert(pool(used = 600_000, burn = 1_000.0, resetsInDays = null), strict)
+        assertEquals(QuotaEngine.AlertLevel.WARNING, alert.level)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `inverted thresholds are rejected`() {
+        QuotaEngine.AlertThresholds(warningUsedRatio = 0.95, criticalUsedRatio = 0.80)
+    }
+
+    @Test
+    fun `alerts list keeps only pools needing attention, critical first`() {
+        val pools = listOf(
+            pool(used = 100_000, resetsInDays = 5).copy(id = "ok"),
+            pool(used = 850_000, burn = 1_000.0, resetsInDays = null).copy(id = "warn"),
+            pool(used = 1_000_000).copy(id = "dead"),
+        )
+        val alerts = QuotaEngine.alerts(pools)
+        assertEquals(listOf("dead", "warn"), alerts.map { it.poolId })
+    }
+
+    @Test
+    fun `countdown label formats days, hours and minutes`() {
+        // 550k left at 100k/day = 5.5 days.
+        assertEquals(
+            "5d 12h to exhaustion",
+            QuotaEngine.countdownLabel(QuotaEngine.forecast(pool(used = 450_000))),
+        )
+        // 25k left at 100k/day = 6 hours.
+        assertEquals(
+            "6h 0m to exhaustion",
+            QuotaEngine.countdownLabel(QuotaEngine.forecast(pool(used = 975_000))),
+        )
+        // 1k left at 100k/day = 14.4 minutes, rounded to 14m.
+        assertEquals(
+            "14m to exhaustion",
+            QuotaEngine.countdownLabel(QuotaEngine.forecast(pool(used = 999_000))),
+        )
+        assertEquals(
+            "no burn — no exhaustion forecast",
+            QuotaEngine.countdownLabel(QuotaEngine.forecast(pool(used = 10_000, burn = 0.0))),
+        )
+        assertEquals(
+            "exhausted now",
+            QuotaEngine.countdownLabel(QuotaEngine.forecast(pool(used = 1_000_000))),
+        )
+    }
 }
 
 class LogTriageTest {
