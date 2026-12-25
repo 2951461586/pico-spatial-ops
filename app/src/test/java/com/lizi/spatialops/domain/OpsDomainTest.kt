@@ -188,6 +188,91 @@ class LogTriageTest {
         assertEquals(Severity.CRITICAL, escalations.first().worstSeverity)
     }
 
+    private fun filterFixture() = listOf(
+        log(1, 100, "coder-1", Severity.INFO, "task finished in 12s"),
+        log(2, 101, "coder-1", Severity.ERROR, "provider timeout after 30000ms"),
+        log(3, 102, "ops-1", Severity.WARN, "retry budget at 2 of 3"),
+        log(4, 103, "ops-1", Severity.CRITICAL, "quota pool frontier-b forecast exhaustion"),
+    )
+
+    @Test
+    fun `blank filter passes everything in order`() {
+        val events = filterFixture()
+        assertEquals(events, LogTriage.filter(events, LogTriage.LogFilter()))
+        assertEquals(events, LogTriage.filter(events, LogTriage.LogFilter(query = "  ")))
+        assertFalse(LogTriage.LogFilter().isActive)
+    }
+
+    @Test
+    fun `search tokens are ANDed across message, source and level`() {
+        val events = filterFixture()
+        // Message token + source token, case-insensitive.
+        assertEquals(
+            listOf(2L),
+            LogTriage.filter(events, LogTriage.LogFilter(query = "TIMEOUT coder-1")).map { it.id },
+        )
+        // Level name is searchable too.
+        assertEquals(
+            listOf(4L),
+            LogTriage.filter(events, LogTriage.LogFilter(query = "critical quota")).map { it.id },
+        )
+        // One unmatched token kills the match.
+        assertTrue(
+            LogTriage.filter(events, LogTriage.LogFilter(query = "timeout ops-1")).isEmpty(),
+        )
+    }
+
+    @Test
+    fun `minimum severity is inclusive and combines with search`() {
+        val events = filterFixture()
+        assertEquals(
+            listOf(2L, 3L, 4L),
+            LogTriage.filter(
+                events,
+                LogTriage.LogFilter(minimumSeverity = Severity.WARN),
+            ).map { it.id },
+        )
+        assertEquals(
+            listOf(4L),
+            LogTriage.filter(
+                events,
+                LogTriage.LogFilter(query = "ops-1", minimumSeverity = Severity.ERROR),
+            ).map { it.id },
+        )
+        assertTrue(LogTriage.LogFilter(minimumSeverity = Severity.WARN).isActive)
+    }
+
+    @Test
+    fun `severity counts are zero-filled for every level`() {
+        val counts = LogTriage.severityCounts(filterFixture())
+        assertEquals(
+            mapOf(
+                Severity.INFO to 1,
+                Severity.WARN to 1,
+                Severity.ERROR to 1,
+                Severity.CRITICAL to 1,
+            ),
+            counts,
+        )
+        assertEquals(0, LogTriage.severityCounts(emptyList())[Severity.ERROR])
+    }
+
+    @Test
+    fun `filtering before triage keeps counts honest`() {
+        // Two timeouts, but only one survives the source search, so the
+        // incident must report x1 rather than the unfiltered x2.
+        val events = listOf(
+            log(1, 100, "coder-1", Severity.ERROR, "provider timeout after 30000ms"),
+            log(2, 101, "coder-2", Severity.ERROR, "provider timeout after 41000ms"),
+        )
+        val incidents = LogTriage.triage(
+            LogTriage.filter(events, LogTriage.LogFilter(query = "coder-1")),
+            nowMinute = 102,
+        )
+        assertEquals(1, incidents.size)
+        assertEquals(1, incidents.first().count)
+    }
+
     @Test
     fun `empty stream triages to nothing`() {
         assertTrue(LogTriage.triage(emptyList(), nowMinute = 0).isEmpty())

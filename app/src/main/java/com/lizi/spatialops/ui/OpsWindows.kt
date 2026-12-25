@@ -19,6 +19,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -284,19 +286,71 @@ fun QuotaWindow(store: OpsStore) {
 @Composable
 fun LogWindow(store: OpsStore) {
     var snapshot by remember { mutableStateOf(store.snapshot) }
+    var query by remember { mutableStateOf("") }
+    var minimumSeverity by remember { mutableStateOf<Severity?>(null) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(2_000)
             snapshot = store.snapshot
         }
     }
-    val incidents = LogTriage.triage(snapshot.logs, store.nowMinute)
+    // Filtering happens on raw events before triage, so the counts and
+    // scores on screen always describe the filtered slice, not the whole
+    // firehose hiding behind it.
+    val filter = LogTriage.LogFilter(query = query, minimumSeverity = minimumSeverity)
+    val filtered = LogTriage.filter(snapshot.logs, filter)
+    val counts = LogTriage.severityCounts(snapshot.logs)
+    val incidents = LogTriage.triage(filtered, store.nowMinute)
     val escalations = incidents.count { it.score >= 60 }
     WindowScaffold(
         title = "Incident Stream",
-        subtitle = "${snapshot.logs.size} log lines collapsed to ${incidents.size} incidents · " +
-            "$escalations need attention",
+        subtitle = "${filtered.size} of ${snapshot.logs.size} log lines collapsed to " +
+            "${incidents.size} incidents · $escalations need attention",
     ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            label = { Text("Search message, agent or level (space = AND)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                focusedBorderColor = Accent,
+                unfocusedBorderColor = Muted,
+                focusedLabelColor = Accent,
+                unfocusedLabelColor = Muted,
+                cursorColor = Accent,
+            ),
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SeverityFilterButton("All (${snapshot.logs.size})", minimumSeverity == null) {
+                minimumSeverity = null
+            }
+            SeverityFilterButton(
+                "Warn+ (${(counts[Severity.WARN] ?: 0) + (counts[Severity.ERROR] ?: 0) + (counts[Severity.CRITICAL] ?: 0)})",
+                minimumSeverity == Severity.WARN,
+            ) { minimumSeverity = Severity.WARN }
+            SeverityFilterButton(
+                "Error+ (${(counts[Severity.ERROR] ?: 0) + (counts[Severity.CRITICAL] ?: 0)})",
+                minimumSeverity == Severity.ERROR,
+            ) { minimumSeverity = Severity.ERROR }
+            SeverityFilterButton(
+                "Critical (${counts[Severity.CRITICAL] ?: 0})",
+                minimumSeverity == Severity.CRITICAL,
+            ) { minimumSeverity = Severity.CRITICAL }
+            if (filter.isActive) {
+                Button(onClick = { query = ""; minimumSeverity = null }) { Text("Clear") }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        if (incidents.isEmpty()) {
+            Text(
+                "No log lines match this filter.",
+                color = Muted, fontSize = 16.sp,
+            )
+        }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(incidents) { incident ->
                 Card(
@@ -327,5 +381,12 @@ fun LogWindow(store: OpsStore) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SeverityFilterButton(label: String, selected: Boolean, onClick: () -> Unit) {
+    Button(onClick = onClick) {
+        Text(if (selected) "● $label" else label)
     }
 }

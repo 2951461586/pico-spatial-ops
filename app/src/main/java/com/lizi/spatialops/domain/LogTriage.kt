@@ -21,6 +21,48 @@ object LogTriage {
         val score: Int,
     )
 
+    /**
+     * Operator filter for the incident window, applied to raw events
+     * *before* triage so incident counts and scores describe exactly the
+     * slice on screen.
+     *
+     * [query] is whitespace-tokenised with AND semantics: every token must
+     * appear (case-insensitively) in the message, the source agent id or
+     * the severity name, so "coder timeout" and "error coder-1" both work
+     * the way an operator typing in a headset would expect. A blank query
+     * matches everything. [minimumSeverity] is inclusive; null means all
+     * levels.
+     */
+    data class LogFilter(
+        val query: String = "",
+        val minimumSeverity: Severity? = null,
+    ) {
+        val isActive: Boolean
+            get() = query.isNotBlank() || minimumSeverity != null
+
+        fun matches(event: LogEvent): Boolean {
+            if (minimumSeverity != null && event.severity.ordinal < minimumSeverity.ordinal) {
+                return false
+            }
+            val tokens = query.lowercase().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) return true
+            val haystack = "${event.message} ${event.sourceAgentId} ${event.severity.name}"
+                .lowercase()
+            return tokens.all { it in haystack }
+        }
+    }
+
+    /** Events passing [filter], input order preserved. */
+    fun filter(events: List<LogEvent>, filter: LogFilter): List<LogEvent> =
+        if (!filter.isActive) events else events.filter { filter.matches(it) }
+
+    /** Per-severity line counts (every level present, zero-filled) for filter chips. */
+    fun severityCounts(events: List<LogEvent>): Map<Severity, Int> {
+        val counts = Severity.entries.associateWith { 0 }.toMutableMap()
+        for (event in events) counts[event.severity] = (counts[event.severity] ?: 0) + 1
+        return counts
+    }
+
     private val volatileToken = Regex("""\b[0-9a-f]{8,}\b|\b\d+(\.\d+)?\b""")
 
     /** Normalise a message so "timeout after 3000ms" == "timeout after 5120ms". */
