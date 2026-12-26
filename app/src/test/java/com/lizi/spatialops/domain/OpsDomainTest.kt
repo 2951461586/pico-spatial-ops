@@ -348,3 +348,95 @@ class OpsStoreTest {
         assertFalse(forecasts.first().survivesToReset)
     }
 }
+
+class RoutingExplanationTest {
+
+    private fun snapshot(): OpsSnapshot = SeedData.initialSnapshot()
+
+    @Test
+    fun `explanation ranks legal candidates and names every rejection`() {
+        val task = OpsTask("t1", "review", Capability.CODE, estimatedUnits = 10_000)
+        val why = AgentRouter.explain(task, snapshot())
+        // Only coder-1 and coder-2 can legally take a code task in the seed.
+        assertEquals(setOf("coder-1", "coder-2"), why.ranked.map { it.agent?.id }.toSet())
+        assertTrue(why.ranked[0].score >= why.ranked[1].score)
+        assertEquals(AgentRouter.route(task, snapshot()).agent?.id, why.winner?.agent?.id)
+        assertNotNull(why.runnerUp)
+        assertNotNull(why.margin)
+        val rejected = why.rejected.associateBy { it.agentId }
+        assertEquals("offline", rejected["coder-3"]?.reason)
+        assertTrue(rejected["scout-1"]?.reason?.contains("no code capability") == true)
+        assertTrue(rejected["studio-1"]?.reason?.contains("no code capability") == true)
+        // Every agent is accounted for exactly once.
+        assertEquals(snapshot().agents.size, why.ranked.size + why.rejected.size)
+    }
+
+    @Test
+    fun `unaffordable task rejects on quota with the numbers shown`() {
+        val task = OpsTask("t2", "huge", Capability.CODE, estimatedUnits = 999_000_000)
+        val why = AgentRouter.explain(task, snapshot())
+        assertTrue(why.ranked.isEmpty())
+        assertNull(why.winner)
+        assertNull(why.margin)
+        val coder1 = why.rejected.first { it.agentId == "coder-1" }
+        assertTrue(coder1.reason.contains("cannot afford"))
+    }
+
+    @Test
+    fun `full agent is rejected for having no free slot`() {
+        val snap = snapshot()
+        val full = snap.copy(
+            agents = snap.agents.map {
+                if (it.id == "coder-1") it.copy(runningTasks = it.maxConcurrency) else it
+            },
+        )
+        val task = OpsTask("t3", "review", Capability.CODE, estimatedUnits = 1_000)
+        val reason = AgentRouter.rejectionReason(task, full.agent("coder-1")!!, full)
+        assertTrue(reason?.contains("no free slot") == true)
+        // The other coder still routes, uncontested.
+        val why = AgentRouter.explain(task, full)
+        assertEquals(listOf("coder-2"), why.ranked.map { it.agent?.id })
+        assertNull(why.margin)
+    }
+}
+
+class AgentDetailTest {
+
+    private fun snapshot(): OpsSnapshot = SeedData.initialSnapshot()
+
+    @Test
+    fun `detail assembles pool, peers and newest logs first`() {
+        val detail = AgentDetail.detail("coder-1", snapshot(), logLimit = 2)
+        assertNotNull(detail)
+        detail!!
+        assertEquals("frontier-a", detail.pool?.id)
+        assertNotNull(detail.forecast)
+        // Ops Watch is the only other spender on Frontier A.
+        assertEquals(listOf("ops-1"), detail.poolPeers.map { it.id })
+        assertEquals(2, detail.recentLogs.size)
+        assertTrue(detail.recentLogs.first().message.contains("review-2210"))
+        assertTrue(
+            detail.recentLogs[0].epochMinute > detail.recentLogs[1].epochMinute,
+        )
+        assertEquals(Severity.ERROR, detail.worstRecentSeverity)
+        assertTrue(detail.headline.contains("Coder One"))
+    }
+
+    @Test
+    fun `detail surfaces the dying pool alert for coder two`() {
+        val detail = AgentDetail.detail("coder-2", snapshot())!!
+        assertEquals("frontier-b", detail.pool?.id)
+        assertEquals(QuotaEngine.Health.AT_RISK, detail.forecast?.health)
+        assertEquals(QuotaEngine.AlertLevel.WARNING, detail.alert?.level)
+        assertEquals(listOf("coder-3"), detail.poolPeers.map { it.id })
+    }
+
+    @Test
+    fun `unknown agent has no detail and zero log limit hides logs`() {
+        assertNull(AgentDetail.detail("nope", snapshot()))
+        assertTrue(
+            AgentDetail.detail("coder-1", snapshot(), logLimit = 0)!!
+                .recentLogs.isEmpty(),
+        )
+    }
+}

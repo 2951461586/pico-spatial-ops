@@ -10,7 +10,7 @@ arranged around them, all rendering one shared fleet state:
 
 | Window | What it shows |
 | --- | --- |
-| **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console that routes a task and explains the decision |
+| **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console; tapping an agent (or dispatching) opens a detail panel with pool health, pool peers, recent logs and the router's full explanation — ranked candidates with score reasons, margin, and why each other agent was rejected |
 | **Quota wall** | API credit pools ranked by forecast urgency: exhaustion countdown, warning/critical alert thresholds (≥80%/≥95% used or <3d/<1d left) with reasons, whether each pool survives to its reset, safety score |
 | **Incident stream** | The raw log firehose collapsed by fingerprinting into scored incidents, worst first; search box (space-separated AND tokens over message/agent/level) and All/Warn+/Error+/Critical level filter, applied before triage so counts stay honest |
 
@@ -35,7 +35,9 @@ app/src/main/java/com/lizi/spatialops/
     Models.kt              AgentNode, QuotaPool, LogEvent, OpsTask, OpsSnapshot
     QuotaEngine.kt         Exhaustion forecasts, alert thresholds, countdown, urgency ranking, what-if burn
     LogTriage.kt           Search/level filter -> fingerprint -> cluster -> score -> escalate
-    AgentRouter.kt         Capability/slot/quota-legal routing with reasons
+    AgentRouter.kt         Capability/slot/quota-legal routing; explain() ranks
+                           candidates and names every rejection reason
+    AgentDetail.kt         Detail-panel assembly: pool forecast/alert, peers, logs
     OpsStore.kt            Deterministic seeded fleet simulation (shared clock)
     SeedData.kt            Synthetic demo fleet (labelled sample data)
 app/src/test/...           JUnit tests for the whole domain layer

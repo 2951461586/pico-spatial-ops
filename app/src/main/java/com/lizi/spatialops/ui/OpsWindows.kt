@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lizi.spatialops.domain.AgentDetail
 import com.lizi.spatialops.domain.AgentNode
 import com.lizi.spatialops.domain.AgentRouter
 import com.lizi.spatialops.domain.AgentStatus
@@ -100,6 +101,8 @@ fun AgentBoardWindow(store: OpsStore) {
     var snapshot by remember { mutableStateOf(store.snapshot) }
     var running by remember { mutableStateOf(true) }
     var lastDecision by remember { mutableStateOf<AgentRouter.Decision?>(null) }
+    var lastExplanation by remember { mutableStateOf<AgentRouter.Explanation?>(null) }
+    var selectedAgentId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(running) {
         while (running) {
@@ -125,7 +128,11 @@ fun AgentBoardWindow(store: OpsStore) {
                     estimatedUnits = 120_000,
                     priority = 5,
                 )
+                // Keep the full explanation, not just the winner, so the
+                // detail panel can show runner-up scores and rejections.
+                lastExplanation = AgentRouter.explain(task, snapshot)
                 lastDecision = AgentRouter.route(task, snapshot)
+                lastDecision?.agent?.let { selectedAgentId = it.id }
             }) { Text("Dispatch code task") }
             Button(onClick = { snapshot = store.advance() }) { Text("Step +1 min") }
         }
@@ -142,18 +149,38 @@ fun AgentBoardWindow(store: OpsStore) {
                 fontSize = 16.sp,
             )
         }
+        // Detail panel for the tapped (or just-dispatched-to) agent, with
+        // the routing explanation underneath when a dispatch has happened.
+        selectedAgentId?.let { id ->
+            AgentDetail.detail(id, snapshot)?.let { detail ->
+                Spacer(Modifier.height(14.dp))
+                AgentDetailPanel(detail, lastExplanation)
+            }
+        }
         Spacer(Modifier.height(14.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(snapshot.agents) { agent -> AgentCard(agent, snapshot) }
+            items(snapshot.agents) { agent ->
+                AgentCard(agent, snapshot, selected = agent.id == selectedAgentId) {
+                    selectedAgentId = agent.id
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun AgentCard(agent: AgentNode, snapshot: OpsSnapshot) {
+private fun AgentCard(
+    agent: AgentNode,
+    snapshot: OpsSnapshot,
+    selected: Boolean = false,
+    onClick: () -> Unit = {},
+) {
     val pool = snapshot.quota(agent.quotaPoolId)
     Card(
-        colors = CardDefaults.cardColors(containerColor = Panel),
+        onClick = onClick,
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) Color(0xFF24304A) else Panel,
+        ),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -192,6 +219,99 @@ private fun AgentCard(agent: AgentNode, snapshot: OpsSnapshot) {
                     "${pool.provider}: ${pool.remainingUnits} ${pool.unit} left",
                     color = Muted, fontSize = 14.sp,
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Detail panel under the dispatch console: one agent up close (pool health,
+ * pool peers, recent logs) plus, after a dispatch, the router's full
+ * explanation — ranked candidates with score reasons and every rejection.
+ */
+@Composable
+private fun AgentDetailPanel(
+    detail: AgentDetail.Detail,
+    explanation: AgentRouter.Explanation?,
+) {
+    val agent = detail.agent
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Panel),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(
+                detail.headline,
+                color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "model ${agent.model} · capabilities " +
+                    agent.capabilities.joinToString { it.name.lowercase() } +
+                    " · median ${agent.medianLatencySec}s · " +
+                    "success ${(agent.successRate * 100).toInt()}%",
+                color = Muted, fontSize = 15.sp,
+            )
+            detail.pool?.let { pool ->
+                val forecast = detail.forecast
+                Text(
+                    "pool ${pool.provider}: ${pool.remainingUnits} ${pool.unit} left" +
+                        (forecast?.let {
+                            " · ${it.health.name} · safety ${it.safetyScore} · " +
+                                QuotaEngine.countdownLabel(it)
+                        } ?: "") +
+                        if (detail.poolPeers.isEmpty()) " · sole spender"
+                        else " · shared with " +
+                            detail.poolPeers.joinToString { it.displayName },
+                    color = Muted, fontSize = 15.sp,
+                )
+            }
+            detail.alert?.takeIf { it.level != QuotaEngine.AlertLevel.NONE }?.let { alert ->
+                Text(
+                    "pool alert ${alert.level.name}: ${alert.reasons.joinToString(" · ")}",
+                    color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) Bad else Warn,
+                    fontSize = 15.sp,
+                )
+            }
+            if (detail.recentLogs.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "recent logs" + (detail.worstRecentSeverity?.let {
+                        " (worst ${it.name})"
+                    } ?: ""),
+                    color = Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                )
+                detail.recentLogs.forEach { log ->
+                    Text(
+                        "${log.severity.name} · ${log.message}",
+                        color = severityColor(log.severity), fontSize = 14.sp,
+                    )
+                }
+            }
+            explanation?.let { why ->
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "why routed \"${why.task.title}\" (${why.task.capability.name.lowercase()})" +
+                        (why.margin?.let { " · margin ${"%.1f".format(it)}" } ?: ""),
+                    color = Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                )
+                if (why.ranked.isEmpty()) {
+                    Text("no legal agent for this task", color = Bad, fontSize = 15.sp)
+                }
+                why.ranked.forEachIndexed { index, decision ->
+                    Text(
+                        "${index + 1}. ${decision.agent?.displayName} " +
+                            "score ${"%.1f".format(decision.score)}: " +
+                            decision.reasons.joinToString(" · "),
+                        color = if (index == 0) Good else Muted, fontSize = 14.sp,
+                    )
+                }
+                why.rejected.forEach { rejection ->
+                    Text(
+                        "✕ ${rejection.displayName}: ${rejection.reason}",
+                        color = Muted, fontSize = 14.sp,
+                    )
+                }
             }
         }
     }
