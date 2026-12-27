@@ -21,6 +21,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +45,7 @@ import com.lizi.spatialops.domain.OpsSnapshot
 import com.lizi.spatialops.domain.OpsStore
 import com.lizi.spatialops.domain.OpsTask
 import com.lizi.spatialops.domain.QuotaEngine
+import com.lizi.spatialops.domain.QuotaPool
 import com.lizi.spatialops.domain.Severity
 import kotlinx.coroutines.delay
 
@@ -317,11 +319,17 @@ private fun AgentDetailPanel(
     }
 }
 
-/** Second window: quota pools ranked by urgency. */
+/** Second window: quota pools ranked by urgency, plus the what-if simulator. */
 @Composable
 fun QuotaWindow(store: OpsStore) {
     // Re-read on a slow cadence; the default window owns the clock.
     var snapshot by remember { mutableStateOf(store.snapshot) }
+    // Simulator state: which pool, burn scale, one-off spend as a share of
+    // what remains. Simulation runs on a copy in QuotaEngine, so exploring
+    // scenarios never spends the live pool.
+    var selectedPoolId by remember { mutableStateOf<String?>(null) }
+    var burnMultiplier by remember { mutableStateOf(1f) }
+    var oneOffShare by remember { mutableStateOf(0f) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(2_000)
@@ -332,11 +340,33 @@ fun QuotaWindow(store: OpsStore) {
     val alertsByPool = QuotaEngine.alerts(snapshot.quotas).associateBy { it.poolId }
     val criticalCount = alertsByPool.values.count { it.level == QuotaEngine.AlertLevel.CRITICAL }
     val warningCount = alertsByPool.values.count { it.level == QuotaEngine.AlertLevel.WARNING }
+    // Default the simulator to the most urgent pool until the operator taps one.
+    val simulatedPool = snapshot.quotas.firstOrNull { it.id == selectedPoolId }
+        ?: forecasts.firstOrNull()?.pool
     WindowScaffold(
         title = "Quota Wall",
         subtitle = "$criticalCount critical · $warningCount warning · most urgent pool first · " +
-            "forecast at current burn rate",
+            "tap a pool to simulate it",
     ) {
+        simulatedPool?.let { pool ->
+            WhatIfSimulator(
+                pool = pool,
+                burnMultiplier = burnMultiplier,
+                oneOffShare = oneOffShare,
+                onBurnMultiplier = { burnMultiplier = it },
+                onOneOffShare = { oneOffShare = it },
+                onPreset = { scenario ->
+                    burnMultiplier = scenario.burnMultiplier.toFloat()
+                    oneOffShare = if (pool.remainingUnits > 0) {
+                        scenario.oneOffUnits.toFloat() / pool.remainingUnits.toFloat()
+                    } else {
+                        0f
+                    }
+                },
+                onReset = { burnMultiplier = 1f; oneOffShare = 0f },
+            )
+            Spacer(Modifier.height(14.dp))
+        }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(forecasts) { forecast ->
                 val pool = forecast.pool
@@ -346,7 +376,14 @@ fun QuotaWindow(store: OpsStore) {
                     QuotaEngine.Health.AT_RISK, QuotaEngine.Health.EXHAUSTED -> Bad
                 }
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Panel),
+                    onClick = { selectedPoolId = pool.id },
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (pool.id == simulatedPool?.id) {
+                            Color(0xFF24304A)
+                        } else {
+                            Panel
+                        },
+                    ),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -398,6 +435,102 @@ fun QuotaWindow(store: OpsStore) {
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * What-if simulator panel for one pool: burn-scale and one-off-spend sliders
+ * plus one-tap presets, all evaluated by [QuotaEngine.simulate] on a copy of
+ * the pool. Shows baseline -> projected countdown, health, safety, alert and
+ * the plain-language verdict, so "what if I move this batch here / throttle
+ * this pool?" is answered before any real work moves.
+ */
+@Composable
+private fun WhatIfSimulator(
+    pool: QuotaPool,
+    burnMultiplier: Float,
+    oneOffShare: Float,
+    onBurnMultiplier: (Float) -> Unit,
+    onOneOffShare: (Float) -> Unit,
+    onPreset: (QuotaEngine.WhatIfScenario) -> Unit,
+    onReset: () -> Unit,
+) {
+    val scenario = QuotaEngine.WhatIfScenario(
+        burnMultiplier = burnMultiplier.toDouble(),
+        oneOffUnits = (pool.remainingUnits * oneOffShare).toLong(),
+    )
+    val simulation = QuotaEngine.simulate(pool, scenario)
+    val projected = simulation.projected
+    val verdictColor = when {
+        scenario.isBaseline -> Muted
+        projected.health == QuotaEngine.Health.EXHAUSTED -> Bad
+        (simulation.daysLost ?: 0.0) < -0.05 -> Good
+        (simulation.daysLost ?: 0.0) > 0.05 -> Warn
+        else -> Accent
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Panel),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(
+                "What-if: ${pool.provider}",
+                color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "burn x${"%.2f".format(burnMultiplier)} of ${pool.burnPerDay.toLong()} " +
+                    "${pool.unit}/day · one-off ${scenario.oneOffUnits} ${pool.unit} now",
+                color = Muted, fontSize = 15.sp,
+            )
+            Slider(
+                value = burnMultiplier,
+                onValueChange = onBurnMultiplier,
+                valueRange = 0f..3f,
+                steps = 29,
+            )
+            Text(
+                "one-off spend ${(oneOffShare * 100).toInt()}% of remaining " +
+                    "(${pool.remainingUnits} ${pool.unit})",
+                color = Muted, fontSize = 15.sp,
+            )
+            Slider(
+                value = oneOffShare,
+                onValueChange = onOneOffShare,
+                valueRange = 0f..1f,
+                steps = 19,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuotaEngine.whatIfPresets(pool).forEach { (label, preset) ->
+                    Button(onClick = { onPreset(preset) }) {
+                        Text(label.substringBefore(" ("))
+                    }
+                }
+                Button(onClick = onReset) { Text("Reset") }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "${QuotaEngine.countdownLabel(simulation.baseline)} -> " +
+                    QuotaEngine.countdownLabel(projected),
+                color = verdictColor, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "projected ${projected.health.name} · safety ${projected.safetyScore} · " +
+                    if (projected.survivesToReset) "survives to reset" else "DIES BEFORE RESET",
+                color = Muted, fontSize = 15.sp,
+            )
+            Text(simulation.verdict, color = verdictColor, fontSize = 15.sp)
+            simulation.projectedAlert
+                .takeIf { it.level != QuotaEngine.AlertLevel.NONE }
+                ?.let { alert ->
+                    Text(
+                        "projected alert ${alert.level.name}: " +
+                            alert.reasons.joinToString(" · "),
+                        color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) Bad else Warn,
+                        fontSize = 15.sp,
+                    )
+                }
         }
     }
 }

@@ -147,6 +147,87 @@ class QuotaEngineTest {
             QuotaEngine.countdownLabel(QuotaEngine.forecast(pool(used = 1_000_000))),
         )
     }
+
+    @Test
+    fun `what-if baseline changes nothing and never mutates the pool`() {
+        val p = pool(used = 500_000) // 5 days left at 100k/day
+        val sim = QuotaEngine.simulate(p)
+        assertEquals(5.0, sim.baseline.daysUntilExhaustion, 0.001)
+        assertEquals(5.0, sim.projected.daysUntilExhaustion, 0.001)
+        assertEquals(0.0, sim.daysLost!!, 0.001)
+        assertTrue(sim.verdict.contains("baseline"))
+        assertEquals(500_000L, p.usedUnits)
+    }
+
+    @Test
+    fun `what-if doubling burn halves lifetime, halving doubles it`() {
+        val p = pool(used = 500_000, resetsInDays = null)
+        val doubled = QuotaEngine.simulate(p, QuotaEngine.WhatIfScenario(burnMultiplier = 2.0))
+        assertEquals(2.5, doubled.projected.daysUntilExhaustion, 0.001)
+        assertEquals(2.5, doubled.daysLost!!, 0.001)
+        assertTrue(doubled.verdict.contains("loses 2.5d"))
+        val throttled = QuotaEngine.simulate(p, QuotaEngine.WhatIfScenario(burnMultiplier = 0.5))
+        assertEquals(10.0, throttled.projected.daysUntilExhaustion, 0.001)
+        assertEquals(-5.0, throttled.daysLost!!, 0.001)
+        assertTrue(throttled.verdict.contains("gains 5.0d"))
+    }
+
+    @Test
+    fun `what-if throttle can rescue a pool that dies before reset`() {
+        // 400k left at 100k/day dies in 4d, reset in 6d; half burn lasts 8d.
+        val p = pool(used = 600_000, resetsInDays = 6)
+        val sim = QuotaEngine.simulate(p, QuotaEngine.WhatIfScenario(burnMultiplier = 0.5))
+        assertFalse(sim.baseline.survivesToReset)
+        assertTrue(sim.projected.survivesToReset)
+        assertTrue(sim.verdict.contains("now survives to reset"))
+    }
+
+    @Test
+    fun `what-if one-off spend and extra burn compose, clamped at exhaustion`() {
+        val p = pool(used = 500_000, resetsInDays = null)
+        // Spend 100k now, then burn 200k/day: 400k left lasts 2 days.
+        val sim = QuotaEngine.simulate(
+            p,
+            QuotaEngine.WhatIfScenario(extraBurnPerDay = 100_000.0, oneOffUnits = 100_000),
+        )
+        assertEquals(2.0, sim.projected.daysUntilExhaustion, 0.001)
+        // Overspending the pool exhausts it, never overdraws.
+        val drained = QuotaEngine.simulate(
+            p,
+            QuotaEngine.WhatIfScenario(oneOffUnits = 999_000_000),
+        )
+        assertEquals(QuotaEngine.Health.EXHAUSTED, drained.projected.health)
+        assertEquals(QuotaEngine.AlertLevel.CRITICAL, drained.projectedAlert.level)
+        assertTrue(drained.verdict.contains("exhausts the pool immediately"))
+    }
+
+    @Test
+    fun `what-if shedding all load idles the pool with no finite delta`() {
+        val p = pool(used = 500_000)
+        val sim = QuotaEngine.simulate(
+            p,
+            QuotaEngine.WhatIfScenario(extraBurnPerDay = -500_000.0),
+        )
+        assertTrue(sim.projected.daysUntilExhaustion.isInfinite())
+        assertNull(sim.daysLost)
+        assertTrue(sim.verdict.contains("never exhausts"))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `what-if rejects a negative burn multiplier`() {
+        QuotaEngine.WhatIfScenario(burnMultiplier = -1.0)
+    }
+
+    @Test
+    fun `what-if presets are throttle-first and scale the one-off to remaining`() {
+        val p = pool(used = 600_000) // 400k remaining
+        val presets = QuotaEngine.whatIfPresets(p)
+        assertEquals(4, presets.size)
+        assertTrue(presets.first().first.contains("Throttle"))
+        assertEquals(100_000L, presets.last().second.oneOffUnits)
+        // Every preset is runnable as-is.
+        presets.forEach { (_, scenario) -> QuotaEngine.simulate(p, scenario) }
+    }
 }
 
 class LogTriageTest {

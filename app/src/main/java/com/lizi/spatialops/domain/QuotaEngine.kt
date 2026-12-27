@@ -186,6 +186,110 @@ object QuotaEngine {
         }
     }
 
+    /**
+     * One what-if scenario for the quota simulator: scale the observed burn,
+     * add (or, when negative, remove) a flat daily load, and/or spend a
+     * one-off chunk now. The live pool is never mutated — [simulate] works
+     * on a copy, so dragging the simulator sliders cannot spend real quota.
+     */
+    data class WhatIfScenario(
+        /** 1.0 = today's burn, 2.0 = double, 0.5 = throttled to half. */
+        val burnMultiplier: Double = 1.0,
+        /** Flat units/day on top of the scaled burn; negative = shed load. */
+        val extraBurnPerDay: Double = 0.0,
+        /** Units spent immediately, e.g. one big batch job. */
+        val oneOffUnits: Long = 0L,
+    ) {
+        init {
+            require(burnMultiplier >= 0.0) { "burn multiplier must not be negative" }
+            require(oneOffUnits >= 0L) { "one-off units must not be negative" }
+        }
+
+        val isBaseline: Boolean
+            get() = burnMultiplier == 1.0 && extraBurnPerDay == 0.0 && oneOffUnits == 0L
+    }
+
+    /** Baseline vs projected forecast for one [WhatIfScenario]. */
+    data class Simulation(
+        val scenario: WhatIfScenario,
+        val baseline: Forecast,
+        val projected: Forecast,
+        val projectedAlert: QuotaAlert,
+        /**
+         * Days of lifetime lost versus baseline (negative = gained).
+         * Null when either side never exhausts, where a finite delta
+         * would be a lie; [verdict] words that case instead.
+         */
+        val daysLost: Double?,
+        val verdict: String,
+    )
+
+    /**
+     * Run [scenario] against [pool] without touching it. Projected burn is
+     * clamped at zero (shedding more load than exists just idles the pool)
+     * and the one-off spend is clamped at the pool total (exhausted, never
+     * overdrawn), matching how [OpsStore] burns quota.
+     */
+    fun simulate(
+        pool: QuotaPool,
+        scenario: WhatIfScenario = WhatIfScenario(),
+        thresholds: AlertThresholds = AlertThresholds(),
+    ): Simulation {
+        val projectedPool = pool.copy(
+            usedUnits = min(pool.totalUnits, pool.usedUnits + scenario.oneOffUnits),
+            burnPerDay = max(0.0, pool.burnPerDay * scenario.burnMultiplier + scenario.extraBurnPerDay),
+        )
+        val baseline = forecast(pool)
+        val projected = forecast(projectedPool)
+        val before = baseline.daysUntilExhaustion
+        val after = projected.daysUntilExhaustion
+        val daysLost = if (before.isFinite() && after.isFinite()) before - after else null
+        val verdict = when {
+            scenario.isBaseline -> "baseline — no change simulated"
+            projected.health == Health.EXHAUSTED -> "exhausts the pool immediately"
+            before.isFinite() && after.isInfinite() ->
+                "never exhausts at the simulated burn"
+            before.isInfinite() && after.isFinite() ->
+                "starts exhausting: ${countdownLabel(projected)}"
+            daysLost != null && daysLost > 0.05 ->
+                "loses ${"%.1f".format(daysLost)}d of lifetime" +
+                    if (!projected.survivesToReset && baseline.survivesToReset) {
+                        " and now dies before reset"
+                    } else {
+                        ""
+                    }
+            daysLost != null && daysLost < -0.05 ->
+                "gains ${"%.1f".format(-daysLost)}d of lifetime" +
+                    if (projected.survivesToReset && !baseline.survivesToReset) {
+                        " and now survives to reset"
+                    } else {
+                        ""
+                    }
+            else -> "no material change in lifetime"
+        }
+        return Simulation(
+            scenario = scenario,
+            baseline = baseline,
+            projected = projected,
+            projectedAlert = alert(projectedPool, thresholds),
+            daysLost = daysLost,
+            verdict = verdict,
+        )
+    }
+
+    /**
+     * One-tap scenarios for the simulator, ordered throttle-first so the
+     * operator sees the rescue lever before the stress tests. The one-off
+     * preset spends a quarter of what is left, scaled to the pool.
+     */
+    fun whatIfPresets(pool: QuotaPool): List<Pair<String, WhatIfScenario>> = listOf(
+        "Throttle to half burn" to WhatIfScenario(burnMultiplier = 0.5),
+        "Burn +50%" to WhatIfScenario(burnMultiplier = 1.5),
+        "Burn x2" to WhatIfScenario(burnMultiplier = 2.0),
+        "One-off batch (25% of remaining)" to
+            WhatIfScenario(oneOffUnits = pool.remainingUnits / 4),
+    )
+
     /** Can this pool absorb a one-off task without dropping below reserve? */
     fun canAfford(pool: QuotaPool, taskUnits: Long, reserveRatio: Double = 0.05): Boolean {
         val reserve = (pool.totalUnits * reserveRatio).toLong()
