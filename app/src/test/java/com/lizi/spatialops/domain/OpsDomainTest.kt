@@ -521,3 +521,126 @@ class AgentDetailTest {
         )
     }
 }
+
+class IncidentDeskTest {
+
+    private fun incident(
+        fingerprint: String = "provider timeout after #ms",
+        count: Int = 3,
+        worst: Severity = Severity.ERROR,
+        score: Int = 70,
+    ) = LogTriage.Incident(
+        fingerprint = fingerprint,
+        representative = LogEvent(1, 100, "coder-1", worst, "provider timeout"),
+        count = count,
+        worstSeverity = worst,
+        firstSeenMinute = 90,
+        lastSeenMinute = 100,
+        sources = setOf("coder-1"),
+        score = score,
+    )
+
+    @Test
+    fun `unknown incident fires and needs attention above threshold`() {
+        val desk = IncidentDesk()
+        val hot = incident(score = 70)
+        val cold = incident(fingerprint = "digest published", score = 10)
+        assertEquals(IncidentDesk.Status.FIRING, desk.statusOf(hot, nowMinute = 100))
+        assertEquals(listOf(hot), desk.needsAttention(listOf(hot, cold), nowMinute = 100))
+        assertEquals("FIRING", desk.statusLabel(hot, nowMinute = 100))
+    }
+
+    @Test
+    fun `ack mutes repeats but counts them, escalation re-fires`() {
+        val desk = IncidentDesk()
+        desk.acknowledge(incident(count = 3), nowMinute = 100)
+        // More repeats of the same severity: still acked, label shows growth.
+        val grown = incident(count = 7)
+        assertEquals(IncidentDesk.Status.ACKNOWLEDGED, desk.statusOf(grown, nowMinute = 110))
+        assertEquals("ACKED · +4 since ack", desk.statusLabel(grown, nowMinute = 110))
+        assertTrue(desk.needsAttention(listOf(grown), nowMinute = 110).isEmpty())
+        // Same fingerprint turning CRITICAL breaks the ack.
+        val escalated = incident(count = 8, worst = Severity.CRITICAL, score = 95)
+        assertEquals(IncidentDesk.Status.FIRING, desk.statusOf(escalated, nowMinute = 111))
+        assertEquals(
+            "FIRING · escalated since ack",
+            desk.statusLabel(escalated, nowMinute = 111),
+        )
+        // Re-acking at the new severity mutes it again.
+        desk.acknowledge(escalated, nowMinute = 112)
+        assertEquals(
+            IncidentDesk.Status.ACKNOWLEDGED,
+            desk.statusOf(escalated, nowMinute = 113),
+        )
+    }
+
+    @Test
+    fun `silence holds through growth and worsening until expiry`() {
+        val desk = IncidentDesk()
+        desk.silence(incident(), nowMinute = 100, durationMinutes = 30)
+        val worse = incident(count = 50, worst = Severity.CRITICAL, score = 100)
+        assertEquals(IncidentDesk.Status.SILENCED, desk.statusOf(worse, nowMinute = 129))
+        assertEquals("SILENCED · 1m left", desk.statusLabel(worse, nowMinute = 129))
+        assertTrue(desk.needsAttention(listOf(worse), nowMinute = 129).isEmpty())
+        // Expiry minute itself fires again.
+        assertEquals(IncidentDesk.Status.FIRING, desk.statusOf(worse, nowMinute = 130))
+        assertEquals(
+            "FIRING · silence expired",
+            desk.statusLabel(worse, nowMinute = 130),
+        )
+    }
+
+    @Test
+    fun `silence duration must be positive`() {
+        val desk = IncidentDesk()
+        assertTrue(
+            runCatching { desk.silence(incident(), nowMinute = 100, durationMinutes = 0) }
+                .isFailure,
+        )
+        assertEquals(
+            IncidentDesk.Status.FIRING,
+            desk.statusOf(incident(), nowMinute = 100),
+        )
+    }
+
+    @Test
+    fun `ack clears silence, silence overrides ack, reopen forgets`() {
+        val desk = IncidentDesk()
+        val inc = incident()
+        desk.silence(inc, nowMinute = 100, durationMinutes = 30)
+        desk.acknowledge(inc, nowMinute = 105)
+        assertEquals(IncidentDesk.Status.ACKNOWLEDGED, desk.statusOf(inc, nowMinute = 106))
+        assertNull(desk.entry(inc.fingerprint)?.silencedUntilMinute)
+        desk.silence(inc, nowMinute = 110, durationMinutes = 10)
+        assertEquals(IncidentDesk.Status.SILENCED, desk.statusOf(inc, nowMinute = 111))
+        assertTrue(desk.reopen(inc.fingerprint))
+        assertEquals(IncidentDesk.Status.FIRING, desk.statusOf(inc, nowMinute = 111))
+        assertFalse(desk.reopen(inc.fingerprint))
+    }
+
+    @Test
+    fun `summary buckets every incident exactly once`() {
+        val desk = IncidentDesk()
+        val firing = incident(fingerprint = "a", score = 80)
+        val acked = incident(fingerprint = "b", score = 90)
+        val silenced = incident(fingerprint = "c", score = 95)
+        val quiet = incident(fingerprint = "d", score = 5)
+        desk.acknowledge(acked, nowMinute = 100)
+        desk.silence(silenced, nowMinute = 100, durationMinutes = 60)
+        val summary = desk.summary(listOf(firing, acked, silenced, quiet), nowMinute = 101)
+        assertEquals(
+            IncidentDesk.Summary(firing = 2, acknowledged = 1, silenced = 1, needAttention = 1),
+            summary,
+        )
+    }
+
+    @Test
+    fun `prune drops dead fingerprints so a return starts fresh`() {
+        val desk = IncidentDesk()
+        val inc = incident()
+        desk.acknowledge(inc, nowMinute = 100)
+        desk.prune(setOf("some other fingerprint"))
+        assertNull(desk.entry(inc.fingerprint))
+        assertEquals(IncidentDesk.Status.FIRING, desk.statusOf(inc, nowMinute = 200))
+    }
+}

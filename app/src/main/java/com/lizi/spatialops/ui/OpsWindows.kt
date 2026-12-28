@@ -40,6 +40,7 @@ import com.lizi.spatialops.domain.AgentNode
 import com.lizi.spatialops.domain.AgentRouter
 import com.lizi.spatialops.domain.AgentStatus
 import com.lizi.spatialops.domain.Capability
+import com.lizi.spatialops.domain.IncidentDesk
 import com.lizi.spatialops.domain.LogTriage
 import com.lizi.spatialops.domain.OpsSnapshot
 import com.lizi.spatialops.domain.OpsStore
@@ -541,10 +542,20 @@ fun LogWindow(store: OpsStore) {
     var snapshot by remember { mutableStateOf(store.snapshot) }
     var query by remember { mutableStateOf("") }
     var minimumSeverity by remember { mutableStateOf<Severity?>(null) }
+    // Operator ack/silence state, keyed by fingerprint in the domain desk.
+    // deskVersion forces recomposition after a transition, since the desk
+    // itself is plain mutable state, not a Compose snapshot state.
+    val desk = remember { IncidentDesk() }
+    var deskVersion by remember { mutableStateOf(0) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(2_000)
             snapshot = store.snapshot
+            // Forget ack/silence for fingerprints that left the stream.
+            desk.prune(
+                LogTriage.triage(snapshot.logs, store.nowMinute)
+                    .map { it.fingerprint }.toSet(),
+            )
         }
     }
     // Filtering happens on raw events before triage, so the counts and
@@ -554,11 +565,16 @@ fun LogWindow(store: OpsStore) {
     val filtered = LogTriage.filter(snapshot.logs, filter)
     val counts = LogTriage.severityCounts(snapshot.logs)
     val incidents = LogTriage.triage(filtered, store.nowMinute)
-    val escalations = incidents.count { it.score >= 60 }
+    // Reading deskVersion subscribes this window to ack/silence transitions
+    // so they recompose it; "need attention" counts firing incidents only.
+    val deskTick = deskVersion
+    check(deskTick >= 0)
+    val summary = desk.summary(incidents, store.nowMinute)
     WindowScaffold(
         title = "Incident Stream",
         subtitle = "${filtered.size} of ${snapshot.logs.size} log lines collapsed to " +
-            "${incidents.size} incidents · $escalations need attention",
+            "${incidents.size} incidents · ${summary.needAttention} need attention · " +
+            "${summary.acknowledged} acked · ${summary.silenced} silenced",
     ) {
         OutlinedTextField(
             value = query,
@@ -630,6 +646,39 @@ fun LogWindow(store: OpsStore) {
                             incident.representative.message,
                             color = Color.White, fontSize = 17.sp,
                         )
+                        Spacer(Modifier.height(6.dp))
+                        val status = desk.statusOf(incident, store.nowMinute)
+                        Text(
+                            desk.statusLabel(incident, store.nowMinute),
+                            color = when (status) {
+                                IncidentDesk.Status.FIRING ->
+                                    if (incident.score >= 60) Bad else Muted
+                                IncidentDesk.Status.ACKNOWLEDGED -> Warn
+                                IncidentDesk.Status.SILENCED -> Muted
+                            },
+                            fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (status != IncidentDesk.Status.ACKNOWLEDGED) {
+                                Button(onClick = {
+                                    desk.acknowledge(incident, store.nowMinute)
+                                    deskVersion++
+                                }) { Text("Ack") }
+                            }
+                            if (status != IncidentDesk.Status.SILENCED) {
+                                Button(onClick = {
+                                    desk.silence(incident, store.nowMinute, 30)
+                                    deskVersion++
+                                }) { Text("Silence 30m") }
+                            }
+                            if (status != IncidentDesk.Status.FIRING) {
+                                Button(onClick = {
+                                    desk.reopen(incident.fingerprint)
+                                    deskVersion++
+                                }) { Text("Reopen") }
+                            }
+                        }
                     }
                 }
             }
