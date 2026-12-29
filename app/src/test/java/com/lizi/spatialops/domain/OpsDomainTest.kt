@@ -644,3 +644,126 @@ class IncidentDeskTest {
         assertEquals(IncidentDesk.Status.FIRING, desk.statusOf(inc, nowMinute = 200))
     }
 }
+
+class FleetHealthTest {
+
+    private fun agent(
+        id: String,
+        capabilities: Set<Capability>,
+        status: AgentStatus = AgentStatus.ONLINE,
+        running: Int = 1,
+        max: Int = 4,
+        latency: Int = 20,
+        success: Double = 0.99,
+    ) = AgentNode(id, id, "model", capabilities, status, running, max, latency, success, "p")
+
+    /** Two healthy agents covering every capability between them. */
+    private fun healthyAgents() = listOf(
+        agent("a1", setOf(Capability.CODE, Capability.RESEARCH, Capability.MEDIA)),
+        agent(
+            "a2", setOf(Capability.OPS, Capability.CHAT),
+            latency = 30, success = 0.98,
+        ),
+    )
+
+    private fun healthyPool() =
+        QuotaPool("p", "Provider", "tokens", 1_000_000, 100_000, 10_000.0, 20)
+
+    private fun snapshot(
+        agents: List<AgentNode> = healthyAgents(),
+        quotas: List<QuotaPool> = listOf(healthyPool()),
+        logs: List<LogEvent> = emptyList(),
+    ) = OpsSnapshot(agents = agents, quotas = quotas, logs = logs, tick = 0)
+
+    @Test
+    fun `healthy fleet scores 100 with no drivers`() {
+        val overview = FleetHealth.overview(snapshot(), nowMinute = 1_000)
+        assertEquals(100, overview.score)
+        assertEquals(FleetHealth.Grade.HEALTHY, overview.grade)
+        assertTrue(overview.drivers.isEmpty())
+        assertTrue(overview.headline.startsWith("Fleet healthy"))
+        assertEquals(2, overview.agentsUp)
+        assertEquals(6, overview.freeSlots)
+        assertEquals(20, overview.medianLatencySec)
+        assertTrue(overview.uncoveredCapabilities.isEmpty())
+        assertEquals("p", overview.worstPoolId)
+    }
+
+    @Test
+    fun `seed fleet roll-up agrees with the detail engines`() {
+        val overview = FleetHealth.overview(
+            SeedData.initialSnapshot(), nowMinute = SeedData.START_MINUTE,
+        )
+        assertEquals(5, overview.agentsUp)
+        assertEquals(6, overview.agentsTotal)
+        assertEquals(1, overview.agentsOffline)
+        assertEquals(1, overview.agentsDegraded)
+        // frontier-a and frontier-b both warn (die before reset); none critical.
+        assertEquals(2, overview.poolsAlerting)
+        assertEquals(0, overview.poolsCritical)
+        assertEquals("frontier-b", overview.worstPoolId)
+        assertTrue(overview.uncoveredCapabilities.isEmpty())
+        assertTrue(overview.drivers.contains("-12 1 agent(s) offline"))
+        assertFalse(overview.grade == FleetHealth.Grade.HEALTHY)
+    }
+
+    @Test
+    fun `fully offline fleet is capped critical`() {
+        val agents = healthyAgents().map { it.copy(status = AgentStatus.OFFLINE) }
+        val overview = FleetHealth.overview(
+            snapshot(agents = agents, quotas = emptyList()), nowMinute = 1_000,
+        )
+        assertEquals(10, overview.score)
+        assertEquals(FleetHealth.Grade.CRITICAL, overview.grade)
+        assertEquals(0, overview.agentsUp)
+        assertEquals(0.0, overview.loadRatio, 0.001)
+        assertEquals(0.0, overview.meanSuccessRate, 0.001)
+        assertEquals(Capability.entries.toSet(), overview.uncoveredCapabilities.toSet())
+        assertNull(overview.worstPoolId)
+    }
+
+    @Test
+    fun `acked incident stops counting against the score`() {
+        val logs = listOf(
+            LogEvent(1, 1_000, "a1", Severity.CRITICAL, "pool forecast exhaustion"),
+        )
+        val snap = snapshot(logs = logs)
+        val bare = FleetHealth.overview(snap, nowMinute = 1_000)
+        assertEquals(1, bare.incidentsNeedingAttention)
+        assertEquals(92, bare.score)
+
+        val desk = IncidentDesk()
+        desk.acknowledge(LogTriage.triage(logs, 1_000).single(), nowMinute = 1_000)
+        val acked = FleetHealth.overview(snap, nowMinute = 1_000, desk = desk)
+        assertEquals(0, acked.incidentsNeedingAttention)
+        assertEquals(100, acked.score)
+    }
+
+    @Test
+    fun `quota deductions name their drivers worst first`() {
+        val critical = QuotaPool("c", "C", "tokens", 1_000_000, 960_000, 10_000.0, 20)
+        val warning = QuotaPool("w", "W", "tokens", 1_000_000, 850_000, 10_000.0, 20)
+        val overview = FleetHealth.overview(
+            snapshot(quotas = listOf(healthyPool(), warning, critical)),
+            nowMinute = 1_000,
+        )
+        assertEquals(1, overview.poolsCritical)
+        assertEquals(2, overview.poolsAlerting)
+        assertEquals(79, overview.score)
+        assertEquals(FleetHealth.Grade.WATCH, overview.grade)
+        assertEquals("-15 1 quota pool(s) critical", overview.drivers.first())
+    }
+
+    @Test
+    fun `saturated load and weak success both deduct`() {
+        val agents = healthyAgents().map {
+            it.copy(runningTasks = it.maxConcurrency, successRate = 0.85)
+        }
+        val overview = FleetHealth.overview(snapshot(agents = agents), nowMinute = 1_000)
+        assertEquals(1.0, overview.loadRatio, 0.001)
+        assertEquals(0, overview.freeSlots)
+        assertEquals(80, overview.score)
+        assertTrue(overview.drivers.any { it.contains("fleet load 100%") })
+        assertTrue(overview.drivers.any { it.contains("mean success 85%") })
+    }
+}

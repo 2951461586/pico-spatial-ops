@@ -40,6 +40,7 @@ import com.lizi.spatialops.domain.AgentNode
 import com.lizi.spatialops.domain.AgentRouter
 import com.lizi.spatialops.domain.AgentStatus
 import com.lizi.spatialops.domain.Capability
+import com.lizi.spatialops.domain.FleetHealth
 import com.lizi.spatialops.domain.IncidentDesk
 import com.lizi.spatialops.domain.LogTriage
 import com.lizi.spatialops.domain.OpsSnapshot
@@ -51,12 +52,12 @@ import com.lizi.spatialops.domain.Severity
 import kotlinx.coroutines.delay
 
 /**
- * The three spatial windows. Each is a plain Compose surface hosted by a
+ * The four spatial windows. Each is a plain Compose surface hosted by a
  * PICO WindowContainer (declared in Main.kt); they share one [OpsStore] so
  * every window renders the same snapshot of the fleet.
  *
- * Only the default window runs the simulation clock; the quota and log
- * windows are read-only views, which keeps tick ownership obvious.
+ * Only the default window runs the simulation clock; the quota, log and
+ * fleet windows are read-only views, which keeps tick ownership obvious.
  */
 
 private val Ink = Color(0xFF10141C)
@@ -690,5 +691,124 @@ fun LogWindow(store: OpsStore) {
 private fun SeverityFilterButton(label: String, selected: Boolean, onClick: () -> Unit) {
     Button(onClick = onClick) {
         Text(if (selected) "● $label" else label)
+    }
+}
+
+private fun gradeColor(grade: FleetHealth.Grade): Color = when (grade) {
+    FleetHealth.Grade.HEALTHY -> Good
+    FleetHealth.Grade.WATCH -> Accent
+    FleetHealth.Grade.DEGRADED -> Warn
+    FleetHealth.Grade.CRITICAL -> Bad
+}
+
+/**
+ * Fourth window: the fleet health overview. Read-only like the quota and
+ * log windows — it polls the shared store and renders the [FleetHealth]
+ * roll-up, so the score, its drivers and the per-capability cover always
+ * agree with the detail windows. Ack/silence state lives in the incident
+ * window, so this overview counts every hot incident as needing attention.
+ */
+@Composable
+fun FleetWindow(store: OpsStore) {
+    var snapshot by remember { mutableStateOf(store.snapshot) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2_000)
+            snapshot = store.snapshot
+        }
+    }
+    val overview = FleetHealth.overview(snapshot, store.nowMinute)
+    WindowScaffold(
+        title = "Fleet Health",
+        subtitle = overview.headline,
+    ) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Panel),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${overview.score}",
+                        color = gradeColor(overview.grade),
+                        fontSize = 64.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.width(16.dp))
+                    Column {
+                        Text(
+                            overview.grade.name,
+                            color = gradeColor(overview.grade),
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "${overview.agentsUp}/${overview.agentsTotal} agents up · " +
+                                "${overview.freeSlots} free slots · " +
+                                "${overview.runningTasks}/${overview.capacity} tasks",
+                            color = Muted,
+                            fontSize = 16.sp,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                LinearProgressIndicator(
+                    progress = { overview.score / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = gradeColor(overview.grade),
+                )
+                if (overview.drivers.isEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Text("No deductions — nothing is dragging the fleet down.", color = Good)
+                } else {
+                    Spacer(Modifier.height(12.dp))
+                    overview.drivers.forEach { driver ->
+                        Text(driver, color = Warn, fontSize = 16.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Panel),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Text(
+                    "Load ${(overview.loadRatio * 100).toInt()}% · " +
+                        "mean success ${(overview.meanSuccessRate * 100).toInt()}% · " +
+                        "median latency ${overview.medianLatencySec}s",
+                    color = Color.White,
+                    fontSize = 16.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Quota: ${overview.poolsAlerting}/${overview.poolsTotal} pools alerting" +
+                        (overview.worstPoolId?.let {
+                            " · worst $it (${overview.worstPoolCountdown})"
+                        } ?: ""),
+                    color = if (overview.poolsCritical > 0) Bad else Muted,
+                    fontSize = 16.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Incidents: ${overview.incidentsTotal} open · " +
+                        "${overview.incidentsNeedingAttention} need attention · " +
+                        "worst score ${overview.worstIncidentScore}",
+                    color = if (overview.incidentsNeedingAttention > 0) Warn else Muted,
+                    fontSize = 16.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Cover: " + overview.capabilityCoverage.entries.joinToString(" · ") {
+                        "${it.key.name} ${it.value}"
+                    },
+                    color = if (overview.uncoveredCapabilities.isEmpty()) Muted else Bad,
+                    fontSize = 16.sp,
+                )
+            }
+        }
     }
 }
