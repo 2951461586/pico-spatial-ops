@@ -48,6 +48,7 @@ import com.lizi.spatialops.domain.OpsStore
 import com.lizi.spatialops.domain.OpsTask
 import com.lizi.spatialops.domain.QuotaEngine
 import com.lizi.spatialops.domain.QuotaPool
+import com.lizi.spatialops.domain.SeedData
 import com.lizi.spatialops.domain.Severity
 import kotlinx.coroutines.delay
 
@@ -107,6 +108,7 @@ fun AgentBoardWindow(store: OpsStore) {
     var lastDecision by remember { mutableStateOf<AgentRouter.Decision?>(null) }
     var lastExplanation by remember { mutableStateOf<AgentRouter.Explanation?>(null) }
     var selectedAgentId by remember { mutableStateOf<String?>(null) }
+    var scenario by remember { mutableStateOf(store.scenario) }
 
     LaunchedEffect(running) {
         while (running) {
@@ -139,6 +141,31 @@ fun AgentBoardWindow(store: OpsStore) {
                 lastDecision?.agent?.let { selectedAgentId = it.id }
             }) { Text("Dispatch code task") }
             Button(onClick = { snapshot = store.advance() }) { Text("Step +1 min") }
+        }
+        // Scenario switcher: re-seeds the shared store, so the quota,
+        // incident and fleet windows follow within their 2s poll. Stale
+        // dispatch/detail state from the old room is cleared with it.
+        Spacer(Modifier.height(10.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Scenario:", color = Muted, fontSize = 16.sp)
+            SeedData.Scenario.entries.forEach { option ->
+                Button(onClick = {
+                    snapshot = store.loadScenario(option)
+                    scenario = option
+                    lastDecision = null
+                    lastExplanation = null
+                    selectedAgentId = null
+                }) {
+                    Text(if (option == scenario) "✓ ${option.label}" else option.label)
+                }
+            }
+        }
+        scenario?.let { current ->
+            Spacer(Modifier.height(6.dp))
+            Text(current.description, color = Muted, fontSize = 14.sp)
         }
         lastDecision?.let { decision ->
             Spacer(Modifier.height(10.dp))

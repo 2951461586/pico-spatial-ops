@@ -11,15 +11,39 @@ import kotlin.random.Random
  * same seed, same room history. That keeps demos reproducible and lets the
  * unit tests assert exact state transitions.
  */
-class OpsStore(seed: Long = 42L) {
+class OpsStore(private val seed: Long = 42L) {
 
-    private val rng = Random(seed)
+    private var rng = Random(seed)
     private var nextLogId: Long = 10_000L
 
     var snapshot: OpsSnapshot = SeedData.initialSnapshot()
         private set
 
+    /**
+     * Scenario the room was last re-seeded into, or null for the original
+     * seed fleet the room boots with. The agent board highlights the
+     * matching scenario button; the other windows just render [snapshot]
+     * and pick the switch up on their next poll.
+     */
+    var scenario: SeedData.Scenario? = null
+        private set
+
     val nowMinute: Long get() = SeedData.START_MINUTE + snapshot.tick
+
+    /**
+     * Re-seed the whole room into [scenario] at tick 0. The RNG is
+     * re-seeded per scenario, so loading the same scenario twice replays
+     * the same history — a demo can be rehearsed and repeated exactly.
+     * Log ids restart above every seeded id, so triage never sees a
+     * duplicate id across the switch.
+     */
+    fun loadScenario(scenario: SeedData.Scenario): OpsSnapshot {
+        this.scenario = scenario
+        rng = Random(seed + (scenario.ordinal + 1) * 1_000L)
+        snapshot = SeedData.scenarioSnapshot(scenario)
+        nextLogId = maxOf(10_000L, (snapshot.logs.maxOfOrNull { it.id } ?: 0L) + 1)
+        return snapshot
+    }
 
     /** Advance the room by one simulated minute. */
     fun advance(): OpsSnapshot {

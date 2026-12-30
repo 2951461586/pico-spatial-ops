@@ -767,3 +767,108 @@ class FleetHealthTest {
         assertTrue(overview.drivers.any { it.contains("mean success 85%") })
     }
 }
+
+class SeedScenarioTest {
+
+    @Test
+    fun `normal scenario is calm on every axis`() {
+        val snap = SeedData.scenarioSnapshot(SeedData.Scenario.NORMAL)
+        assertEquals(0L, snap.tick)
+        assertTrue(QuotaEngine.alerts(snap.quotas).isEmpty())
+        assertTrue(snap.quotas.all { QuotaEngine.forecast(it).survivesToReset })
+        assertTrue(snap.agents.none { it.status == AgentStatus.OFFLINE })
+        assertTrue(snap.agents.none { it.status == AgentStatus.DEGRADED })
+        assertTrue(snap.logs.none { it.severity.ordinal >= Severity.ERROR.ordinal })
+    }
+
+    @Test
+    fun `quota crisis scenario puts most pools critical`() {
+        val snap = SeedData.scenarioSnapshot(SeedData.Scenario.QUOTA_CRISIS)
+        val alerts = QuotaEngine.alerts(snap.quotas)
+        assertEquals(snap.quotas.size, alerts.size)
+        assertTrue(
+            alerts.count { it.level == QuotaEngine.AlertLevel.CRITICAL } >= 3,
+        )
+        assertTrue(snap.quotas.none { QuotaEngine.forecast(it).survivesToReset })
+        // Fleet saturated: every agent still up is at full concurrency.
+        assertTrue(
+            snap.agents.filter { it.status != AgentStatus.OFFLINE }
+                .all { it.runningTasks == it.maxConcurrency },
+        )
+        // A critical alarm naming every pool (the seed stream already
+        // carries one), ids unique across the whole stream.
+        for (pool in snap.quotas) {
+            assertTrue(
+                snap.logs.any {
+                    it.severity == Severity.CRITICAL &&
+                        it.message.contains(pool.id)
+                },
+            )
+        }
+        assertEquals(snap.logs.size, snap.logs.map { it.id }.distinct().size)
+    }
+
+    @Test
+    fun `log storm collapses into a few scored incidents`() {
+        val snap = SeedData.scenarioSnapshot(SeedData.Scenario.LOG_STORM)
+        assertTrue(snap.logs.size >= 60)
+        assertEquals(snap.logs.size, snap.logs.map { it.id }.distinct().size)
+        val incidents = LogTriage.triage(snap.logs, SeedData.START_MINUTE)
+        // The firehose is a handful of repeating failures, not 60 rows.
+        assertTrue(incidents.size <= 12)
+        assertTrue(incidents.first().count >= 10)
+        assertEquals(Severity.CRITICAL, incidents.first().worstSeverity)
+        assertTrue(
+            LogTriage.escalations(snap.logs, SeedData.START_MINUTE).isNotEmpty(),
+        )
+        // Degraded agents carry the storm; quotas stay unremarkable.
+        assertTrue(snap.agents.count { it.status == AgentStatus.DEGRADED } >= 2)
+        assertTrue(
+            QuotaEngine.alerts(snap.quotas)
+                .none { it.level == QuotaEngine.AlertLevel.CRITICAL },
+        )
+    }
+
+    @Test
+    fun `scenarios are deterministic and keep the same fleet shape`() {
+        for (scenario in SeedData.Scenario.entries) {
+            val a = SeedData.scenarioSnapshot(scenario)
+            val b = SeedData.scenarioSnapshot(scenario)
+            assertEquals(a, b)
+            // Same agents and pools in every scenario: only their state
+            // changes, so windows never see a different fleet roster.
+            assertEquals(
+                SeedData.initialSnapshot().agents.map { it.id },
+                a.agents.map { it.id },
+            )
+            assertEquals(
+                SeedData.initialSnapshot().quotas.map { it.id },
+                a.quotas.map { it.id },
+            )
+            assertTrue(a.quotas.all { it.usedUnits in 0..it.totalUnits })
+            assertTrue(a.logs.all { it.epochMinute <= SeedData.START_MINUTE })
+        }
+    }
+
+    @Test
+    fun `loading a scenario resets the store and replays identically`() {
+        val store = OpsStore(seed = 7)
+        repeat(10) { store.advance() }
+        val loaded = store.loadScenario(SeedData.Scenario.LOG_STORM)
+        assertEquals(SeedData.Scenario.LOG_STORM, store.scenario)
+        assertEquals(0L, loaded.tick)
+        assertEquals(SeedData.scenarioSnapshot(SeedData.Scenario.LOG_STORM), loaded)
+
+        // Same scenario loaded twice replays the same history, and new
+        // log lines never reuse a seeded id.
+        repeat(20) { store.advance() }
+        val firstRun = store.snapshot
+        store.loadScenario(SeedData.Scenario.LOG_STORM)
+        repeat(20) { store.advance() }
+        assertEquals(firstRun, store.snapshot)
+        assertEquals(
+            store.snapshot.logs.size,
+            store.snapshot.logs.map { it.id }.distinct().size,
+        )
+    }
+}

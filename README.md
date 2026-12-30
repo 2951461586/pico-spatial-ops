@@ -10,7 +10,7 @@ arranged around them, all rendering one shared fleet state:
 
 | Window | What it shows |
 | --- | --- |
-| **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console; tapping an agent (or dispatching) opens a detail panel with pool health, pool peers, recent logs and the router's full explanation — ranked candidates with score reasons, margin, and why each other agent was rejected |
+| **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console and a scenario switcher (Normal / Quota crisis / Log storm re-seed the shared store at tick 0, deterministically, so every window follows); tapping an agent (or dispatching) opens a detail panel with pool health, pool peers, recent logs and the router's full explanation — ranked candidates with score reasons, margin, and why each other agent was rejected |
 | **Quota wall** | API credit pools ranked by forecast urgency: exhaustion countdown, warning/critical alert thresholds (≥80%/≥95% used or <3d/<1d left) with reasons, whether each pool survives to its reset, safety score; tap a pool to run the what-if simulator (burn-scale + one-off-spend sliders and throttle/+50%/x2/batch presets) showing baseline → projected countdown, health, alert and a plain-language verdict, simulated on a copy so exploring never spends the live pool |
 | **Fleet health** | One-glance roll-up of the other three: 0–100 score and grade from a transparent deduction ledger (offline/degraded agents, quota alerts, firing incidents, uncovered capabilities, load, success rate), every lost point naming its driver, plus free slots, worst pool countdown and per-capability cover |
 | **Incident stream** | The raw log firehose collapsed by fingerprinting into scored incidents, worst first; search box (space-separated AND tokens over message/agent/level) and All/Warn+/Error+/Critical level filter, applied before triage so counts stay honest; per-incident Ack / Silence 30m / Reopen state machine — acked repeats stay muted (label counts new repeats) but a severity escalation re-fires, silence holds until expiry, and "need attention" counts firing incidents only |
@@ -45,7 +45,8 @@ app/src/main/java/com/lizi/spatialops/
                            candidates and names every rejection reason
     AgentDetail.kt         Detail-panel assembly: pool forecast/alert, peers, logs
     OpsStore.kt            Deterministic seeded fleet simulation (shared clock)
-    SeedData.kt            Synthetic demo fleet (labelled sample data)
+    SeedData.kt            Synthetic demo fleet (labelled sample data) + scenario
+                           snapshots (Normal / Quota crisis / Log storm)
 app/src/test/...           JUnit tests for the whole domain layer
 ```
 
@@ -102,7 +103,11 @@ PICO Spatial Plugin + PICO Emulator (PICO OS 6), Android SDK platform 35.
 
 All agents, balances and logs are synthetic seed data
 (`domain/SeedData.kt`) so the room is alive on first launch, including one
-quota pool forecast to die before its reset. Replacing the seed with a
+quota pool forecast to die before its reset. The agent board's scenario
+switcher re-seeds the room into Normal (calm pools, quiet logs), Quota
+crisis (pools near exhaustion, fleet saturated) or Log storm (a
+60-line error firehose that triage collapses into a few incidents) for
+demos; loading the same scenario twice replays identically. Replacing the seed with a
 real telemetry feed only means producing `OpsSnapshot`s from that feed;
 no UI or domain changes are needed.
 
