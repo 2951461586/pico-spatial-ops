@@ -28,6 +28,20 @@ class OpsStore(private val seed: Long = 42L) {
     var scenario: SeedData.Scenario? = null
         private set
 
+    /**
+     * Room-wide accessibility settings (text scale, contrast). Held here
+     * rather than in one window's Compose state so a change on the agent
+     * board reaches the quota, incident and fleet windows on their next
+     * poll, like every other piece of shared room state. Survives scenario
+     * re-seeds: loading a demo scenario must not shrink the operator's text.
+     */
+    var accessibility: Accessibility.Settings = Accessibility.Settings()
+        private set
+
+    fun updateAccessibility(settings: Accessibility.Settings) {
+        accessibility = settings
+    }
+
     val nowMinute: Long get() = SeedData.START_MINUTE + snapshot.tick
 
     /**

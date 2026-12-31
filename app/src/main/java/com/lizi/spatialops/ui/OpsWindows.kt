@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,17 +25,24 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lizi.spatialops.domain.Accessibility
 import com.lizi.spatialops.domain.AgentDetail
 import com.lizi.spatialops.domain.AgentNode
 import com.lizi.spatialops.domain.AgentRouter
@@ -61,43 +69,78 @@ import kotlinx.coroutines.delay
  * fleet windows are read-only views, which keeps tick ownership obvious.
  */
 
-private val Ink = Color(0xFF10141C)
-private val Panel = Color(0xFF1B2230)
-private val Accent = Color(0xFF4CC9F0)
-private val Good = Color(0xFF51CF66)
-private val Warn = Color(0xFFFFC94D)
-private val Bad = Color(0xFFFF6B6B)
-private val Muted = Color(0xFF9AA7BD)
+/**
+ * Compose colours for one [Accessibility.Palette]. The domain layer owns
+ * the hex values and their WCAG contrast ratios; this is only the wrapper
+ * that lets windows render them. Provided by [WindowScaffold] through
+ * [LocalRoomColors], so the high-contrast toggle repaints every window.
+ */
+private class RoomColors(palette: Accessibility.Palette) {
+    val ink = Color(palette.ink)
+    val panel = Color(palette.panel)
+    val selected = Color(palette.selected)
+    val primaryText = Color(palette.primaryText)
+    val muted = Color(palette.muted)
+    val accent = Color(palette.accent)
+    val good = Color(palette.good)
+    val warn = Color(palette.warn)
+    val bad = Color(palette.bad)
+    val critical = Color(palette.critical)
+}
+
+private val LocalRoomColors = staticCompositionLocalOf {
+    RoomColors(Accessibility.STANDARD_PALETTE)
+}
 
 @Composable
-private fun WindowScaffold(title: String, subtitle: String, content: @Composable () -> Unit) {
-    MaterialTheme {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Ink)
-                .padding(24.dp),
-        ) {
-            Text(title, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-            Text(subtitle, color = Muted, fontSize = 16.sp)
-            Spacer(Modifier.height(16.dp))
-            content()
+private fun WindowScaffold(
+    title: String,
+    subtitle: String,
+    settings: Accessibility.Settings = Accessibility.Settings(),
+    content: @Composable () -> Unit,
+) {
+    val colors = RoomColors(Accessibility.paletteFor(settings))
+    val density = LocalDensity.current
+    // Text scale rides on LocalDensity.fontScale, so every .sp size in the
+    // window scales together without each call site knowing about it.
+    CompositionLocalProvider(
+        LocalRoomColors provides colors,
+        LocalDensity provides Density(
+            density.density,
+            density.fontScale * settings.textScale.toFloat(),
+        ),
+    ) {
+        MaterialTheme {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.ink)
+                    .padding(24.dp),
+            ) {
+                Text(
+                    title, color = colors.primaryText,
+                    fontSize = 30.sp, fontWeight = FontWeight.Bold,
+                )
+                Text(subtitle, color = colors.muted, fontSize = 16.sp)
+                Spacer(Modifier.height(16.dp))
+                content()
+            }
         }
     }
 }
 
-private fun statusColor(status: AgentStatus): Color = when (status) {
-    AgentStatus.ONLINE -> Good
-    AgentStatus.BUSY -> Accent
-    AgentStatus.DEGRADED -> Warn
-    AgentStatus.OFFLINE -> Bad
+private fun statusColor(status: AgentStatus, colors: RoomColors): Color = when (status) {
+    AgentStatus.ONLINE -> colors.good
+    AgentStatus.BUSY -> colors.accent
+    AgentStatus.DEGRADED -> colors.warn
+    AgentStatus.OFFLINE -> colors.bad
 }
 
-private fun severityColor(severity: Severity): Color = when (severity) {
-    Severity.INFO -> Muted
-    Severity.WARN -> Warn
-    Severity.ERROR -> Bad
-    Severity.CRITICAL -> Color(0xFFFF2E63)
+private fun severityColor(severity: Severity, colors: RoomColors): Color = when (severity) {
+    Severity.INFO -> colors.muted
+    Severity.WARN -> colors.warn
+    Severity.ERROR -> colors.bad
+    Severity.CRITICAL -> colors.critical
 }
 
 /** Default window: the agent board plus the dispatch console. */
@@ -109,6 +152,9 @@ fun AgentBoardWindow(store: OpsStore) {
     var lastExplanation by remember { mutableStateOf<AgentRouter.Explanation?>(null) }
     var selectedAgentId by remember { mutableStateOf<String?>(null) }
     var scenario by remember { mutableStateOf(store.scenario) }
+    // Display settings mirror the store's copy; writing through to the
+    // store is what carries them to the other three windows.
+    var accessibility by remember { mutableStateOf(store.accessibility) }
 
     LaunchedEffect(running) {
         while (running) {
@@ -119,9 +165,11 @@ fun AgentBoardWindow(store: OpsStore) {
 
     WindowScaffold(
         title = "Spatial Agent Ops Room",
+        settings = accessibility,
         subtitle = "Tick ${snapshot.tick} · ${snapshot.agents.count { it.status != AgentStatus.OFFLINE }} agents up · " +
             "${snapshot.agents.sumOf { it.runningTasks }} tasks running",
     ) {
+        val colors = LocalRoomColors.current
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(onClick = { running = !running }) {
                 Text(if (running) "Pause clock" else "Resume clock")
@@ -150,7 +198,7 @@ fun AgentBoardWindow(store: OpsStore) {
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Scenario:", color = Muted, fontSize = 16.sp)
+            Text("Scenario:", color = colors.muted, fontSize = 16.sp)
             SeedData.Scenario.entries.forEach { option ->
                 Button(onClick = {
                     snapshot = store.loadScenario(option)
@@ -165,7 +213,36 @@ fun AgentBoardWindow(store: OpsStore) {
         }
         scenario?.let { current ->
             Spacer(Modifier.height(6.dp))
-            Text(current.description, color = Muted, fontSize = 14.sp)
+            Text(current.description, color = colors.muted, fontSize = 14.sp)
+        }
+        // Accessibility controls: text scale cycles 85/100/115/130%, and
+        // the contrast toggle swaps in the AA-verified palette. Both write
+        // through to the shared store, so all four windows follow.
+        Spacer(Modifier.height(10.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Display:", color = colors.muted, fontSize = 16.sp)
+            Button(
+                onClick = {
+                    accessibility = accessibility.cycleTextScale()
+                    store.updateAccessibility(accessibility)
+                },
+                modifier = Modifier.heightIn(min = Accessibility.MIN_TARGET_DP.dp),
+            ) { Text("Text ${accessibility.textScaleLabel}") }
+            Button(
+                onClick = {
+                    accessibility = accessibility.toggledContrast()
+                    store.updateAccessibility(accessibility)
+                },
+                modifier = Modifier.heightIn(min = Accessibility.MIN_TARGET_DP.dp),
+            ) {
+                Text(
+                    if (accessibility.highContrast) "✓ High contrast"
+                    else "High contrast",
+                )
+            }
         }
         lastDecision?.let { decision ->
             Spacer(Modifier.height(10.dp))
@@ -176,7 +253,7 @@ fun AgentBoardWindow(store: OpsStore) {
                     "Router -> ${decision.agent.displayName} " +
                         "(score ${"%.1f".format(decision.score)}: ${decision.reasons.joinToString(" · ")})"
                 },
-                color = Accent,
+                color = colors.accent,
                 fontSize = 16.sp,
             )
         }
@@ -206,11 +283,12 @@ private fun AgentCard(
     selected: Boolean = false,
     onClick: () -> Unit = {},
 ) {
+    val colors = LocalRoomColors.current
     val pool = snapshot.quota(agent.quotaPoolId)
     Card(
         onClick = onClick,
         colors = CardDefaults.cardColors(
-            containerColor = if (selected) Color(0xFF24304A) else Panel,
+            containerColor = if (selected) Color(0xFF24304A) else colors.panel,
         ),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth(),
@@ -221,34 +299,44 @@ private fun AgentCard(
                     Modifier
                         .width(14.dp)
                         .height(14.dp)
-                        .background(statusColor(agent.status), RoundedCornerShape(7.dp)),
+                        .background(statusColor(agent.status, colors), RoundedCornerShape(7.dp))
+                        .semantics {
+                            contentDescription = "status ${agent.status.name}"
+                        },
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
                     "${agent.displayName} · ${agent.model}",
-                    color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
+                    color = colors.primaryText, fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.weight(1f))
-                Text(agent.status.name, color = statusColor(agent.status), fontSize = 15.sp)
+                // Glyph + name, never colour alone (see Accessibility).
+                Text(
+                    "${Accessibility.statusGlyph(agent.status)} ${agent.status.name}",
+                    color = statusColor(agent.status, colors), fontSize = 15.sp,
+                )
             }
             Spacer(Modifier.height(6.dp))
             Text(
                 "capabilities ${agent.capabilities.joinToString { it.name.lowercase() }} · " +
                     "load ${agent.runningTasks}/${agent.maxConcurrency} · " +
                     "median ${agent.medianLatencySec}s · success ${(agent.successRate * 100).toInt()}%",
-                color = Muted, fontSize = 15.sp,
+                color = colors.muted, fontSize = 15.sp,
             )
             if (pool != null) {
                 Spacer(Modifier.height(8.dp))
                 LinearProgressIndicator(
                     progress = { pool.usedRatio.toFloat() },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = if (pool.usedRatio > 0.85) Bad else Accent,
-                    trackColor = Ink,
+                    modifier = Modifier.fillMaxWidth().semantics {
+                        contentDescription =
+                            "${pool.provider} ${(pool.usedRatio * 100).toInt()}% used"
+                    },
+                    color = if (pool.usedRatio > 0.85) colors.bad else colors.accent,
+                    trackColor = colors.ink,
                 )
                 Text(
                     "${pool.provider}: ${pool.remainingUnits} ${pool.unit} left",
-                    color = Muted, fontSize = 14.sp,
+                    color = colors.muted, fontSize = 14.sp,
                 )
             }
         }
@@ -265,23 +353,24 @@ private fun AgentDetailPanel(
     detail: AgentDetail.Detail,
     explanation: AgentRouter.Explanation?,
 ) {
+    val colors = LocalRoomColors.current
     val agent = detail.agent
     Card(
-        colors = CardDefaults.cardColors(containerColor = Panel),
+        colors = CardDefaults.cardColors(containerColor = colors.panel),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp)) {
             Text(
                 detail.headline,
-                color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+                color = colors.primaryText, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
             )
             Text(
                 "model ${agent.model} · capabilities " +
                     agent.capabilities.joinToString { it.name.lowercase() } +
                     " · median ${agent.medianLatencySec}s · " +
                     "success ${(agent.successRate * 100).toInt()}%",
-                color = Muted, fontSize = 15.sp,
+                color = colors.muted, fontSize = 15.sp,
             )
             detail.pool?.let { pool ->
                 val forecast = detail.forecast
@@ -294,13 +383,13 @@ private fun AgentDetailPanel(
                         if (detail.poolPeers.isEmpty()) " · sole spender"
                         else " · shared with " +
                             detail.poolPeers.joinToString { it.displayName },
-                    color = Muted, fontSize = 15.sp,
+                    color = colors.muted, fontSize = 15.sp,
                 )
             }
             detail.alert?.takeIf { it.level != QuotaEngine.AlertLevel.NONE }?.let { alert ->
                 Text(
                     "pool alert ${alert.level.name}: ${alert.reasons.joinToString(" · ")}",
-                    color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) Bad else Warn,
+                    color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) colors.bad else colors.warn,
                     fontSize = 15.sp,
                 )
             }
@@ -310,12 +399,13 @@ private fun AgentDetailPanel(
                     "recent logs" + (detail.worstRecentSeverity?.let {
                         " (worst ${it.name})"
                     } ?: ""),
-                    color = Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    color = colors.accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                 )
                 detail.recentLogs.forEach { log ->
                     Text(
-                        "${log.severity.name} · ${log.message}",
-                        color = severityColor(log.severity), fontSize = 14.sp,
+                        "${Accessibility.severityGlyph(log.severity)} " +
+                            "${log.severity.name} · ${log.message}",
+                        color = severityColor(log.severity, colors), fontSize = 14.sp,
                     )
                 }
             }
@@ -324,23 +414,23 @@ private fun AgentDetailPanel(
                 Text(
                     "why routed \"${why.task.title}\" (${why.task.capability.name.lowercase()})" +
                         (why.margin?.let { " · margin ${"%.1f".format(it)}" } ?: ""),
-                    color = Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    color = colors.accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                 )
                 if (why.ranked.isEmpty()) {
-                    Text("no legal agent for this task", color = Bad, fontSize = 15.sp)
+                    Text("no legal agent for this task", color = colors.bad, fontSize = 15.sp)
                 }
                 why.ranked.forEachIndexed { index, decision ->
                     Text(
                         "${index + 1}. ${decision.agent?.displayName} " +
                             "score ${"%.1f".format(decision.score)}: " +
                             decision.reasons.joinToString(" · "),
-                        color = if (index == 0) Good else Muted, fontSize = 14.sp,
+                        color = if (index == 0) colors.good else colors.muted, fontSize = 14.sp,
                     )
                 }
                 why.rejected.forEach { rejection ->
                     Text(
                         "✕ ${rejection.displayName}: ${rejection.reason}",
-                        color = Muted, fontSize = 14.sp,
+                        color = colors.muted, fontSize = 14.sp,
                     )
                 }
             }
@@ -374,9 +464,11 @@ fun QuotaWindow(store: OpsStore) {
         ?: forecasts.firstOrNull()?.pool
     WindowScaffold(
         title = "Quota Wall",
+        settings = store.accessibility,
         subtitle = "$criticalCount critical · $warningCount warning · most urgent pool first · " +
             "tap a pool to simulate it",
     ) {
+        val colors = LocalRoomColors.current
         simulatedPool?.let { pool ->
             WhatIfSimulator(
                 pool = pool,
@@ -400,9 +492,9 @@ fun QuotaWindow(store: OpsStore) {
             items(forecasts) { forecast ->
                 val pool = forecast.pool
                 val color = when (forecast.health) {
-                    QuotaEngine.Health.HEALTHY -> Good
-                    QuotaEngine.Health.WATCH -> Warn
-                    QuotaEngine.Health.AT_RISK, QuotaEngine.Health.EXHAUSTED -> Bad
+                    QuotaEngine.Health.HEALTHY -> colors.good
+                    QuotaEngine.Health.WATCH -> colors.warn
+                    QuotaEngine.Health.AT_RISK, QuotaEngine.Health.EXHAUSTED -> colors.bad
                 }
                 Card(
                     onClick = { selectedPoolId = pool.id },
@@ -410,7 +502,7 @@ fun QuotaWindow(store: OpsStore) {
                         containerColor = if (pool.id == simulatedPool?.id) {
                             Color(0xFF24304A)
                         } else {
-                            Panel
+                            colors.panel
                         },
                     ),
                     shape = RoundedCornerShape(16.dp),
@@ -419,7 +511,7 @@ fun QuotaWindow(store: OpsStore) {
                     Column(Modifier.padding(16.dp)) {
                         Row {
                             Text(
-                                pool.provider, color = Color.White,
+                                pool.provider, color = colors.primaryText,
                                 fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                             )
                             Spacer(Modifier.weight(1f))
@@ -431,9 +523,12 @@ fun QuotaWindow(store: OpsStore) {
                         Spacer(Modifier.height(8.dp))
                         LinearProgressIndicator(
                             progress = { pool.usedRatio.toFloat() },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics {
+                                contentDescription =
+                                    "${pool.provider} ${(pool.usedRatio * 100).toInt()}% used"
+                            },
                             color = color,
-                            trackColor = Ink,
+                            trackColor = colors.ink,
                         )
                         Spacer(Modifier.height(6.dp))
                         // Countdown is the glanceable number; the alert line
@@ -445,7 +540,7 @@ fun QuotaWindow(store: OpsStore) {
                         alertsByPool[pool.id]?.let { alert ->
                             Text(
                                 "${alert.level.name}: ${alert.reasons.joinToString(" · ")}",
-                                color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) Bad else Warn,
+                                color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) colors.bad else colors.warn,
                                 fontSize = 15.sp,
                             )
                         }
@@ -455,11 +550,11 @@ fun QuotaWindow(store: OpsStore) {
                                     " · resets in ${it}d · " +
                                         if (forecast.survivesToReset) "survives to reset" else "DIES BEFORE RESET"
                                 } ?: " · pay as you go"),
-                            color = Muted, fontSize = 15.sp,
+                            color = colors.muted, fontSize = 15.sp,
                         )
                         Text(
                             "alerts: warning ≥80% used or <3d left · critical ≥95% used or <1d left",
-                            color = Muted, fontSize = 13.sp,
+                            color = colors.muted, fontSize = 13.sp,
                         )
                     }
                 }
@@ -485,6 +580,7 @@ private fun WhatIfSimulator(
     onPreset: (QuotaEngine.WhatIfScenario) -> Unit,
     onReset: () -> Unit,
 ) {
+    val colors = LocalRoomColors.current
     val scenario = QuotaEngine.WhatIfScenario(
         burnMultiplier = burnMultiplier.toDouble(),
         oneOffUnits = (pool.remainingUnits * oneOffShare).toLong(),
@@ -492,26 +588,26 @@ private fun WhatIfSimulator(
     val simulation = QuotaEngine.simulate(pool, scenario)
     val projected = simulation.projected
     val verdictColor = when {
-        scenario.isBaseline -> Muted
-        projected.health == QuotaEngine.Health.EXHAUSTED -> Bad
-        (simulation.daysLost ?: 0.0) < -0.05 -> Good
-        (simulation.daysLost ?: 0.0) > 0.05 -> Warn
-        else -> Accent
+        scenario.isBaseline -> colors.muted
+        projected.health == QuotaEngine.Health.EXHAUSTED -> colors.bad
+        (simulation.daysLost ?: 0.0) < -0.05 -> colors.good
+        (simulation.daysLost ?: 0.0) > 0.05 -> colors.warn
+        else -> colors.accent
     }
     Card(
-        colors = CardDefaults.cardColors(containerColor = Panel),
+        colors = CardDefaults.cardColors(containerColor = colors.panel),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp)) {
             Text(
                 "What-if: ${pool.provider}",
-                color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+                color = colors.primaryText, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
             )
             Text(
                 "burn x${"%.2f".format(burnMultiplier)} of ${pool.burnPerDay.toLong()} " +
                     "${pool.unit}/day · one-off ${scenario.oneOffUnits} ${pool.unit} now",
-                color = Muted, fontSize = 15.sp,
+                color = colors.muted, fontSize = 15.sp,
             )
             Slider(
                 value = burnMultiplier,
@@ -522,7 +618,7 @@ private fun WhatIfSimulator(
             Text(
                 "one-off spend ${(oneOffShare * 100).toInt()}% of remaining " +
                     "(${pool.remainingUnits} ${pool.unit})",
-                color = Muted, fontSize = 15.sp,
+                color = colors.muted, fontSize = 15.sp,
             )
             Slider(
                 value = oneOffShare,
@@ -547,7 +643,7 @@ private fun WhatIfSimulator(
             Text(
                 "projected ${projected.health.name} · safety ${projected.safetyScore} · " +
                     if (projected.survivesToReset) "survives to reset" else "DIES BEFORE RESET",
-                color = Muted, fontSize = 15.sp,
+                color = colors.muted, fontSize = 15.sp,
             )
             Text(simulation.verdict, color = verdictColor, fontSize = 15.sp)
             simulation.projectedAlert
@@ -556,7 +652,7 @@ private fun WhatIfSimulator(
                     Text(
                         "projected alert ${alert.level.name}: " +
                             alert.reasons.joinToString(" · "),
-                        color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) Bad else Warn,
+                        color = if (alert.level == QuotaEngine.AlertLevel.CRITICAL) colors.bad else colors.warn,
                         fontSize = 15.sp,
                     )
                 }
@@ -600,10 +696,12 @@ fun LogWindow(store: OpsStore) {
     val summary = desk.summary(incidents, store.nowMinute)
     WindowScaffold(
         title = "Incident Stream",
+        settings = store.accessibility,
         subtitle = "${filtered.size} of ${snapshot.logs.size} log lines collapsed to " +
             "${incidents.size} incidents · ${summary.needAttention} need attention · " +
             "${summary.acknowledged} acked · ${summary.silenced} silenced",
     ) {
+        val colors = LocalRoomColors.current
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
@@ -611,13 +709,13 @@ fun LogWindow(store: OpsStore) {
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = Accent,
-                unfocusedBorderColor = Muted,
-                focusedLabelColor = Accent,
-                unfocusedLabelColor = Muted,
-                cursorColor = Accent,
+                focusedTextColor = colors.primaryText,
+                unfocusedTextColor = colors.primaryText,
+                focusedBorderColor = colors.accent,
+                unfocusedBorderColor = colors.muted,
+                focusedLabelColor = colors.accent,
+                unfocusedLabelColor = colors.muted,
+                cursorColor = colors.accent,
             ),
         )
         Spacer(Modifier.height(10.dp))
@@ -645,34 +743,35 @@ fun LogWindow(store: OpsStore) {
         if (incidents.isEmpty()) {
             Text(
                 "No log lines match this filter.",
-                color = Muted, fontSize = 16.sp,
+                color = colors.muted, fontSize = 16.sp,
             )
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(incidents) { incident ->
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Panel),
+                    colors = CardDefaults.cardColors(containerColor = colors.panel),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(16.dp)) {
                         Row {
                             Text(
-                                incident.worstSeverity.name,
-                                color = severityColor(incident.worstSeverity),
+                                "${Accessibility.severityGlyph(incident.worstSeverity)} " +
+                                    incident.worstSeverity.name,
+                                color = severityColor(incident.worstSeverity, colors),
                                 fontSize = 15.sp, fontWeight = FontWeight.Bold,
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
                                 "x${incident.count} · score ${incident.score} · " +
                                     incident.sources.joinToString(),
-                                color = Muted, fontSize = 14.sp,
+                                color = colors.muted, fontSize = 14.sp,
                             )
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(
                             incident.representative.message,
-                            color = Color.White, fontSize = 17.sp,
+                            color = colors.primaryText, fontSize = 17.sp,
                         )
                         Spacer(Modifier.height(6.dp))
                         val status = desk.statusOf(incident, store.nowMinute)
@@ -680,9 +779,9 @@ fun LogWindow(store: OpsStore) {
                             desk.statusLabel(incident, store.nowMinute),
                             color = when (status) {
                                 IncidentDesk.Status.FIRING ->
-                                    if (incident.score >= 60) Bad else Muted
-                                IncidentDesk.Status.ACKNOWLEDGED -> Warn
-                                IncidentDesk.Status.SILENCED -> Muted
+                                    if (incident.score >= 60) colors.bad else colors.muted
+                                IncidentDesk.Status.ACKNOWLEDGED -> colors.warn
+                                IncidentDesk.Status.SILENCED -> colors.muted
                             },
                             fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                         )
@@ -716,16 +815,19 @@ fun LogWindow(store: OpsStore) {
 
 @Composable
 private fun SeverityFilterButton(label: String, selected: Boolean, onClick: () -> Unit) {
-    Button(onClick = onClick) {
+    Button(
+        onClick = onClick,
+        modifier = Modifier.heightIn(min = Accessibility.MIN_TARGET_DP.dp),
+    ) {
         Text(if (selected) "● $label" else label)
     }
 }
 
-private fun gradeColor(grade: FleetHealth.Grade): Color = when (grade) {
-    FleetHealth.Grade.HEALTHY -> Good
-    FleetHealth.Grade.WATCH -> Accent
-    FleetHealth.Grade.DEGRADED -> Warn
-    FleetHealth.Grade.CRITICAL -> Bad
+private fun gradeColor(grade: FleetHealth.Grade, colors: RoomColors): Color = when (grade) {
+    FleetHealth.Grade.HEALTHY -> colors.good
+    FleetHealth.Grade.WATCH -> colors.accent
+    FleetHealth.Grade.DEGRADED -> colors.warn
+    FleetHealth.Grade.CRITICAL -> colors.bad
 }
 
 /**
@@ -748,17 +850,19 @@ fun FleetWindow(store: OpsStore) {
     WindowScaffold(
         title = "Fleet Health",
         subtitle = overview.headline,
+        settings = store.accessibility,
     ) {
+        val colors = LocalRoomColors.current
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Panel),
+            colors = CardDefaults.cardColors(containerColor = colors.panel),
             shape = RoundedCornerShape(16.dp),
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         "${overview.score}",
-                        color = gradeColor(overview.grade),
+                        color = gradeColor(overview.grade, colors),
                         fontSize = 64.sp,
                         fontWeight = FontWeight.Bold,
                     )
@@ -766,7 +870,7 @@ fun FleetWindow(store: OpsStore) {
                     Column {
                         Text(
                             overview.grade.name,
-                            color = gradeColor(overview.grade),
+                            color = gradeColor(overview.grade, colors),
                             fontSize = 24.sp,
                             fontWeight = FontWeight.Bold,
                         )
@@ -774,7 +878,7 @@ fun FleetWindow(store: OpsStore) {
                             "${overview.agentsUp}/${overview.agentsTotal} agents up · " +
                                 "${overview.freeSlots} free slots · " +
                                 "${overview.runningTasks}/${overview.capacity} tasks",
-                            color = Muted,
+                            color = colors.muted,
                             fontSize = 16.sp,
                         )
                     }
@@ -783,15 +887,15 @@ fun FleetWindow(store: OpsStore) {
                 LinearProgressIndicator(
                     progress = { overview.score / 100f },
                     modifier = Modifier.fillMaxWidth(),
-                    color = gradeColor(overview.grade),
+                    color = gradeColor(overview.grade, colors),
                 )
                 if (overview.drivers.isEmpty()) {
                     Spacer(Modifier.height(12.dp))
-                    Text("No deductions — nothing is dragging the fleet down.", color = Good)
+                    Text("No deductions — nothing is dragging the fleet down.", color = colors.good)
                 } else {
                     Spacer(Modifier.height(12.dp))
                     overview.drivers.forEach { driver ->
-                        Text(driver, color = Warn, fontSize = 16.sp)
+                        Text(driver, color = colors.warn, fontSize = 16.sp)
                     }
                 }
             }
@@ -799,7 +903,7 @@ fun FleetWindow(store: OpsStore) {
         Spacer(Modifier.height(14.dp))
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Panel),
+            colors = CardDefaults.cardColors(containerColor = colors.panel),
             shape = RoundedCornerShape(16.dp),
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
@@ -807,7 +911,7 @@ fun FleetWindow(store: OpsStore) {
                     "Load ${(overview.loadRatio * 100).toInt()}% · " +
                         "mean success ${(overview.meanSuccessRate * 100).toInt()}% · " +
                         "median latency ${overview.medianLatencySec}s",
-                    color = Color.White,
+                    color = colors.primaryText,
                     fontSize = 16.sp,
                 )
                 Spacer(Modifier.height(8.dp))
@@ -816,7 +920,7 @@ fun FleetWindow(store: OpsStore) {
                         (overview.worstPoolId?.let {
                             " · worst $it (${overview.worstPoolCountdown})"
                         } ?: ""),
-                    color = if (overview.poolsCritical > 0) Bad else Muted,
+                    color = if (overview.poolsCritical > 0) colors.bad else colors.muted,
                     fontSize = 16.sp,
                 )
                 Spacer(Modifier.height(8.dp))
@@ -824,7 +928,7 @@ fun FleetWindow(store: OpsStore) {
                     "Incidents: ${overview.incidentsTotal} open · " +
                         "${overview.incidentsNeedingAttention} need attention · " +
                         "worst score ${overview.worstIncidentScore}",
-                    color = if (overview.incidentsNeedingAttention > 0) Warn else Muted,
+                    color = if (overview.incidentsNeedingAttention > 0) colors.warn else colors.muted,
                     fontSize = 16.sp,
                 )
                 Spacer(Modifier.height(8.dp))
@@ -832,7 +936,7 @@ fun FleetWindow(store: OpsStore) {
                     "Cover: " + overview.capabilityCoverage.entries.joinToString(" · ") {
                         "${it.key.name} ${it.value}"
                     },
-                    color = if (overview.uncoveredCapabilities.isEmpty()) Muted else Bad,
+                    color = if (overview.uncoveredCapabilities.isEmpty()) colors.muted else colors.bad,
                     fontSize = 16.sp,
                 )
             }

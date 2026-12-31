@@ -872,3 +872,103 @@ class SeedScenarioTest {
         )
     }
 }
+
+class AccessibilityTest {
+
+    @Test
+    fun `text scale cycles through every step and wraps`() {
+        var settings = Accessibility.Settings()
+        assertEquals(1.0, settings.textScale, 0.0)
+        assertEquals("100%", settings.textScaleLabel)
+        val seen = mutableListOf<Double>()
+        repeat(Accessibility.TEXT_SCALES.size) {
+            settings = settings.cycleTextScale()
+            seen += settings.textScale
+        }
+        // Full cycle visits every step and lands back at 100%.
+        assertEquals(Accessibility.TEXT_SCALES.toSet(), seen.toSet())
+        assertEquals(1.0, settings.textScale, 0.0)
+        assertEquals(19.55, Accessibility.Settings(textScale = 1.15).scaledSp(17.0), 0.001)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `off-step text scale is rejected`() {
+        Accessibility.Settings(textScale = 1.07)
+    }
+
+    @Test
+    fun `contrast ratio matches WCAG reference values`() {
+        // Black on white is the 21:1 ceiling; identical colours are 1:1.
+        assertEquals(21.0, Accessibility.contrastRatio(0xFF000000, 0xFFFFFFFF), 0.01)
+        assertEquals(1.0, Accessibility.contrastRatio(0xFF4CC9F0, 0xFF4CC9F0), 0.001)
+        // Order does not matter.
+        assertEquals(
+            Accessibility.contrastRatio(0xFF9AA7BD, 0xFF1B2230),
+            Accessibility.contrastRatio(0xFF1B2230, 0xFF9AA7BD),
+            0.0001,
+        )
+    }
+
+    @Test
+    fun `high contrast palette clears AA on every background`() {
+        val palette = Accessibility.HIGH_CONTRAST_PALETTE
+        for (fg in palette.foregrounds) {
+            for (bg in palette.backgrounds) {
+                assertTrue(
+                    "fg ${fg.toString(16)} on bg ${bg.toString(16)}",
+                    Accessibility.meetsAA(fg, bg),
+                )
+            }
+        }
+        assertTrue(palette.worstContrast() >= Accessibility.AA_NORMAL_TEXT)
+    }
+
+    @Test
+    fun `standard palette critical pink is the known AA miss`() {
+        val standard = Accessibility.STANDARD_PALETTE
+        // ~4.4:1 on panel: fine for large text, under the normal-text bar.
+        assertFalse(Accessibility.meetsAA(standard.critical, standard.panel))
+        assertTrue(Accessibility.meetsAA(standard.critical, standard.panel, largeText = true))
+        // The high-contrast palette fixes exactly this pair.
+        val high = Accessibility.HIGH_CONTRAST_PALETTE
+        assertTrue(Accessibility.meetsAA(high.critical, high.panel))
+        assertTrue(high.worstContrast() > standard.worstContrast())
+    }
+
+    @Test
+    fun `palette follows the contrast toggle`() {
+        assertEquals(
+            Accessibility.STANDARD_PALETTE,
+            Accessibility.paletteFor(Accessibility.Settings()),
+        )
+        assertEquals(
+            Accessibility.HIGH_CONTRAST_PALETTE,
+            Accessibility.paletteFor(Accessibility.Settings().toggledContrast()),
+        )
+        assertFalse(Accessibility.Settings().toggledContrast().toggledContrast().highContrast)
+    }
+
+    @Test
+    fun `glyphs are distinct per status and severity`() {
+        // Non-colour encoding only works if no two states share a shape.
+        assertEquals(
+            AgentStatus.entries.size,
+            AgentStatus.entries.map { Accessibility.statusGlyph(it) }.distinct().size,
+        )
+        assertEquals(
+            Severity.entries.size,
+            Severity.entries.map { Accessibility.severityGlyph(it) }.distinct().size,
+        )
+    }
+
+    @Test
+    fun `store holds display settings across scenario loads`() {
+        val store = OpsStore(seed = 7)
+        assertEquals(Accessibility.Settings(), store.accessibility)
+        val big = Accessibility.Settings(textScale = 1.3, highContrast = true)
+        store.updateAccessibility(big)
+        // Re-seeding the room must not reset the operator's display needs.
+        store.loadScenario(SeedData.Scenario.LOG_STORM)
+        assertEquals(big, store.accessibility)
+    }
+}

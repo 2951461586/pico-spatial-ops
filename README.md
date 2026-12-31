@@ -10,7 +10,7 @@ arranged around them, all rendering one shared fleet state:
 
 | Window | What it shows |
 | --- | --- |
-| **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console and a scenario switcher (Normal / Quota crisis / Log storm re-seed the shared store at tick 0, deterministically, so every window follows); tapping an agent (or dispatching) opens a detail panel with pool health, pool peers, recent logs and the router's full explanation — ranked candidates with score reasons, margin, and why each other agent was rejected |
+| **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console, display controls (text scale 85/100/115/130% and a high-contrast palette, applied room-wide) and a scenario switcher (Normal / Quota crisis / Log storm re-seed the shared store at tick 0, deterministically, so every window follows); tapping an agent (or dispatching) opens a detail panel with pool health, pool peers, recent logs and the router's full explanation — ranked candidates with score reasons, margin, and why each other agent was rejected |
 | **Quota wall** | API credit pools ranked by forecast urgency: exhaustion countdown, warning/critical alert thresholds (≥80%/≥95% used or <3d/<1d left) with reasons, whether each pool survives to its reset, safety score; tap a pool to run the what-if simulator (burn-scale + one-off-spend sliders and throttle/+50%/x2/batch presets) showing baseline → projected countdown, health, alert and a plain-language verdict, simulated on a copy so exploring never spends the live pool |
 | **Fleet health** | One-glance roll-up of the other three: 0–100 score and grade from a transparent deduction ledger (offline/degraded agents, quota alerts, firing incidents, uncovered capabilities, load, success rate), every lost point naming its driver, plus free slots, worst pool countdown and per-capability cover |
 | **Incident stream** | The raw log firehose collapsed by fingerprinting into scored incidents, worst first; search box (space-separated AND tokens over message/agent/level) and All/Warn+/Error+/Critical level filter, applied before triage so counts stay honest; per-incident Ack / Silence 30m / Reopen state machine — acked repeats stay muted (label counts new repeats) but a severity escalation re-fires, silence holds until expiry, and "need attention" counts firing incidents only |
@@ -47,8 +47,19 @@ app/src/main/java/com/lizi/spatialops/
     OpsStore.kt            Deterministic seeded fleet simulation (shared clock)
     SeedData.kt            Synthetic demo fleet (labelled sample data) + scenario
                            snapshots (Normal / Quota crisis / Log storm)
+    Accessibility.kt       Text-scale steps, standard/high-contrast palettes with
+                           WCAG contrast ratios, non-colour status/severity glyphs
 app/src/test/...           JUnit tests for the whole domain layer
 ```
+
+Accessibility: text scale rides on Compose `LocalDensity.fontScale`, so
+every window scales together; the high-contrast palette is verified in
+unit tests to clear WCAG AA (≥4.5:1) for every foreground on every
+background (the standard palette's critical pink on panel, ~4.4:1, is the
+pinned known miss it fixes). Status and severity are never colour-only —
+each carries a distinct glyph (●/◐/▲/✕, ℹ/▲/✕/⬢) plus its name, progress
+bars expose spoken percentages, and filter/display buttons meet the 48dp
+minimum target.
 
 Design rule: **decisions live in pure Kotlin, windows only render.**
 Quota forecasts, log triage and routing are deterministic functions with
