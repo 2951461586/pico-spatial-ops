@@ -25,6 +25,59 @@ dashboard with tabs cannot do.
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    subgraph seed["Seed / scenarios"]
+        SeedData["SeedData<br/>Normal · Quota crisis · Log storm"]
+    end
+    subgraph store["Shared state"]
+        OpsStore["OpsStore<br/>one snapshot, one clock"]
+    end
+    subgraph domain["Domain (pure Kotlin, JVM-tested)"]
+        QuotaEngine["QuotaEngine<br/>forecasts, alerts, what-if"]
+        LogTriage["LogTriage<br/>filter, fingerprint, score"]
+        IncidentDesk["IncidentDesk<br/>ack / silence state machine"]
+        AgentRouter["AgentRouter<br/>route + explain"]
+        AgentDetail["AgentDetail<br/>detail-panel assembly"]
+        FleetHealth["FleetHealth<br/>score + deduction ledger"]
+        Accessibility["Accessibility<br/>text scale, palettes, glyphs"]
+    end
+    subgraph windows["Four spatial windows (render only)"]
+        Board["Agent board<br/>dispatch, scenarios, display"]
+        QuotaWall["Quota Wall"]
+        Health["Fleet Health"]
+        Incidents["Incident Stream"]
+    end
+    SeedData -->|"deterministic re-seed"| OpsStore
+    OpsStore -->|"OpsSnapshot"| Board
+    OpsStore -->|"OpsSnapshot"| QuotaWall
+    OpsStore -->|"OpsSnapshot"| Health
+    OpsStore -->|"OpsSnapshot"| Incidents
+    Board -->|"dispatch / scenario / display"| OpsStore
+    Incidents -->|"ack / silence / reopen"| IncidentDesk
+    QuotaEngine -.-> QuotaWall
+    QuotaEngine -.-> AgentRouter
+    LogTriage -.-> Incidents
+    LogTriage -.-> FleetHealth
+    IncidentDesk -.-> Incidents
+    AgentRouter -.-> Board
+    AgentDetail -.-> Board
+    FleetHealth -.-> Health
+    Accessibility -.-> Board
+    Accessibility -.-> QuotaWall
+    Accessibility -.-> Health
+    Accessibility -.-> Incidents
+```
+
+Data flows one way: `SeedData` (or a future telemetry feed) produces an
+`OpsSnapshot`, `OpsStore` holds the single shared copy and clock, and
+the four windows render it. Operator actions (dispatch, scenario
+switch, display settings, ack/silence) write back through the store or
+the domain state machines, so no window can drift from another. The
+dashed edges are pure functions the windows call while rendering —
+they decide, the windows only draw. A timed walkthrough of the room
+lives in [docs/demo-script.md](docs/demo-script.md).
+
 ```
 app/src/main/java/com/lizi/spatialops/
   Main.kt                  Spatial layout: DefaultWindowContainer + 3 WindowContainers
