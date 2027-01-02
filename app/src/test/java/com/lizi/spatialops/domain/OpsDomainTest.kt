@@ -972,3 +972,152 @@ class AccessibilityTest {
         assertEquals(big, store.accessibility)
     }
 }
+
+class LogIndexTest {
+
+    private fun log(id: Long, minute: Long, agent: String, sev: Severity, msg: String) =
+        LogEvent(id, minute, agent, sev, msg)
+
+    private fun stream() = listOf(
+        log(1, 100, "coder-1", Severity.ERROR, "provider timeout after 30000ms"),
+        log(2, 101, "coder-2", Severity.ERROR, "provider timeout after 41000ms"),
+        log(3, 102, "ops-1", Severity.INFO, "task finished in 12s"),
+        log(4, 103, "ops-1", Severity.CRITICAL, "quota pool frontier-b forecast exhaustion"),
+        log(5, 104, "coder-1", Severity.WARN, "retry budget at 2 of 3"),
+    )
+
+    @Test
+    fun `incremental index matches batch triage across appends and evictions`() {
+        val index = LogTriage.IncrementalIndex()
+        val all = stream()
+        // Grow line by line, then evict from the front like the store's
+        // ring buffer; every step must equal a from-scratch triage.
+        for (end in 1..all.size) {
+            val slice = all.take(end)
+            assertEquals(LogTriage.triage(slice, 110), index.update(slice, 110))
+        }
+        for (start in 1..all.size) {
+            val slice = all.drop(start)
+            assertEquals(LogTriage.triage(slice, 110), index.update(slice, 110))
+        }
+        assertEquals(0, index.lineCount)
+        assertEquals(0, index.clusterCount)
+    }
+
+    @Test
+    fun `append touches only its own cluster and fingerprints only new lines`() {
+        val index = LogTriage.IncrementalIndex()
+        index.update(stream(), nowMinute = 110)
+        val grown = stream() + log(6, 105, "coder-1", Severity.ERROR, "provider timeout after 99000ms")
+        val incidents = index.update(grown, nowMinute = 110)
+        assertEquals(LogTriage.triage(grown, 110), incidents)
+        val stats = index.lastStats
+        assertEquals(1, stats.addedLines)
+        assertEquals(0, stats.removedLines)
+        assertEquals(1, stats.fingerprintsComputed)
+        assertEquals(1, stats.clustersTouched)
+        assertTrue(stats.clustersTotal > 1)
+        assertEquals(grown.size, stats.linesTotal)
+        // Re-running the identical slice is a no-op diff.
+        assertEquals(incidents, index.update(grown, nowMinute = 110))
+        assertEquals(0, index.lastStats.addedLines)
+        assertEquals(0, index.lastStats.clustersTouched)
+        assertEquals(0, index.lastStats.fingerprintsComputed)
+    }
+
+    @Test
+    fun `filter narrowing and widening stay honest through the index`() {
+        val index = LogTriage.IncrementalIndex()
+        val all = stream()
+        index.update(all, nowMinute = 110)
+        val narrowed = LogTriage.filter(all, LogTriage.LogFilter(query = "coder-1"))
+        val incidents = index.update(narrowed, nowMinute = 110)
+        assertEquals(LogTriage.triage(narrowed, 110), incidents)
+        assertEquals(all.size - narrowed.size, index.lastStats.removedLines)
+        // Widening back restores the full clustering exactly.
+        assertEquals(LogTriage.triage(all, 110), index.update(all, 110))
+    }
+
+    @Test
+    fun `removing the worst line de-escalates and re-picks the representative`() {
+        val index = LogTriage.IncrementalIndex()
+        val events = listOf(
+            log(1, 100, "a", Severity.WARN, "provider timeout after 30000ms"),
+            log(2, 105, "b", Severity.CRITICAL, "provider timeout after 41000ms"),
+        )
+        val hot = index.update(events, nowMinute = 106).single()
+        assertEquals(Severity.CRITICAL, hot.worstSeverity)
+        assertEquals(2L, hot.representative.id)
+        val cooled = index.update(events.take(1), nowMinute = 106).single()
+        assertEquals(Severity.WARN, cooled.worstSeverity)
+        assertEquals(1L, cooled.representative.id)
+        assertEquals(setOf("a"), cooled.sources)
+        assertEquals(100L, cooled.lastSeenMinute)
+    }
+
+    @Test
+    fun `duplicate lines count with multiplicity`() {
+        val index = LogTriage.IncrementalIndex()
+        val line = log(1, 100, "a", Severity.ERROR, "provider timeout after 30000ms")
+        assertEquals(3, index.update(listOf(line, line, line), 101).single().count)
+        assertEquals(1, index.update(listOf(line), 101).single().count)
+        assertEquals(2, index.lastStats.removedLines)
+    }
+
+    @Test
+    fun `scenario re-seed replacement and reset rebuild cleanly`() {
+        val index = LogTriage.IncrementalIndex()
+        index.update(SeedData.initialSnapshot().logs, SeedData.START_MINUTE)
+        val storm = SeedData.scenarioSnapshot(SeedData.Scenario.LOG_STORM).logs
+        assertEquals(
+            LogTriage.triage(storm, SeedData.START_MINUTE),
+            index.update(storm, SeedData.START_MINUTE),
+        )
+        index.reset()
+        assertEquals(0, index.lineCount)
+        assertEquals(
+            LogTriage.triage(storm, SeedData.START_MINUTE),
+            index.update(storm, SeedData.START_MINUTE),
+        )
+        assertEquals(storm.size, index.lastStats.addedLines)
+    }
+
+    @Test
+    fun `recency rescoring needs no new lines`() {
+        val index = LogTriage.IncrementalIndex()
+        val fresh = index.update(stream(), nowMinute = 105)
+        val stale = index.incidents(nowMinute = 500)
+        assertEquals(LogTriage.triage(stream(), 500), stale)
+        assertTrue(stale.maxOf { it.score } < fresh.maxOf { it.score })
+    }
+
+    @Test
+    fun `incident pages slice clamp and report hasMore`() {
+        // Fingerprints strip numbers, so distinct clusters need distinct text.
+        val distinct = LogTriage.triage(
+            (1..45).map {
+                log(it.toLong(), 100, "a", Severity.INFO, "event ${"x".repeat(it)} done")
+            },
+            nowMinute = 100,
+        )
+        assertEquals(45, distinct.size)
+        val first = LogTriage.page(distinct)
+        assertEquals(LogTriage.DEFAULT_PAGE_SIZE, first.items.size)
+        assertTrue(first.hasMore)
+        assertEquals(LogTriage.DEFAULT_PAGE_SIZE, first.nextOffset)
+        val last = LogTriage.page(distinct, offset = 40, limit = 20)
+        assertEquals(5, last.items.size)
+        assertFalse(last.hasMore)
+        assertEquals(45, last.shownThrough)
+        // Offsets clamp instead of throwing when the list shrinks under us.
+        val clamped = LogTriage.page(distinct, offset = 999, limit = 20)
+        assertEquals(45, clamped.offset)
+        assertTrue(clamped.items.isEmpty())
+        assertEquals(0, LogTriage.page(distinct, offset = -3).offset)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `page limit must be positive`() {
+        LogTriage.page(emptyList(), limit = 0)
+    }
+}

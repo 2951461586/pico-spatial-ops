@@ -13,7 +13,7 @@ arranged around them, all rendering one shared fleet state:
 | **Agent board** (default, 1600×900) | Every agent's status, load, latency and success rate, plus a dispatch console, display controls (text scale 85/100/115/130% and a high-contrast palette, applied room-wide) and a scenario switcher (Normal / Quota crisis / Log storm re-seed the shared store at tick 0, deterministically, so every window follows); tapping an agent (or dispatching) opens a detail panel with pool health, pool peers, recent logs and the router's full explanation — ranked candidates with score reasons, margin, and why each other agent was rejected |
 | **Quota wall** | API credit pools ranked by forecast urgency: exhaustion countdown, warning/critical alert thresholds (≥80%/≥95% used or <3d/<1d left) with reasons, whether each pool survives to its reset, safety score; tap a pool to run the what-if simulator (burn-scale + one-off-spend sliders and throttle/+50%/x2/batch presets) showing baseline → projected countdown, health, alert and a plain-language verdict, simulated on a copy so exploring never spends the live pool |
 | **Fleet health** | One-glance roll-up of the other three: 0–100 score and grade from a transparent deduction ledger (offline/degraded agents, quota alerts, firing incidents, uncovered capabilities, load, success rate), every lost point naming its driver, plus free slots, worst pool countdown and per-capability cover |
-| **Incident stream** | The raw log firehose collapsed by fingerprinting into scored incidents, worst first; search box (space-separated AND tokens over message/agent/level) and All/Warn+/Error+/Critical level filter, applied before triage so counts stay honest; per-incident Ack / Silence 30m / Reopen state machine — acked repeats stay muted (label counts new repeats) but a severity escalation re-fires, silence holds until expiry, and "need attention" counts firing incidents only |
+| **Incident stream** | The raw log firehose collapsed by fingerprinting into scored incidents, worst first; search box (space-separated AND tokens over message/agent/level) and All/Warn+/Error+/Critical level filter, applied before triage so counts stay honest; per-incident Ack / Silence 30m / Reopen state machine — acked repeats stay muted (label counts new repeats) but a severity escalation re-fires, silence holds until expiry, and "need attention" counts firing incidents only; clustering is incremental (polls/keystrokes diff the stream and touch only changed clusters, subtitle shows lines/clusters touched) and the card list is virtualised — fingerprint-keyed LazyColumn composing one 20-card page at a time with "show more" |
 
 ## Why spatial
 
@@ -89,7 +89,9 @@ app/src/main/java/com/lizi/spatialops/
     Models.kt              AgentNode, QuotaPool, LogEvent, OpsTask, OpsSnapshot
     QuotaEngine.kt         Exhaustion forecasts, alert thresholds, countdown, urgency ranking,
                            what-if simulator (simulate/presets on a pool copy)
-    LogTriage.kt           Search/level filter -> fingerprint -> cluster -> score -> escalate
+    LogTriage.kt           Search/level filter -> fingerprint -> cluster -> score -> escalate;
+                           IncrementalIndex diffs stream slices (only changed clusters
+                           rebuilt, batch-equal results) + incident paging for the window
     IncidentDesk.kt        Ack/silence state machine keyed by fingerprint (expiry and
                            severity-escalation re-fire, attention summary)
     FleetHealth.kt         Overview roll-up: score/grade + deduction drivers composed

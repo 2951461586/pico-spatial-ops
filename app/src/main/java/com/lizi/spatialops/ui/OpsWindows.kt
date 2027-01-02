@@ -671,13 +671,23 @@ fun LogWindow(store: OpsStore) {
     // itself is plain mutable state, not a Compose snapshot state.
     val desk = remember { IncidentDesk() }
     var deskVersion by remember { mutableStateOf(0) }
+    // Incremental clustering: polls and search keystrokes diff against the
+    // previous slice instead of re-fingerprinting the whole stream. A
+    // second index tracks the unfiltered stream for ack/silence pruning.
+    val logIndex = remember { LogTriage.IncrementalIndex() }
+    val pruneIndex = remember { LogTriage.IncrementalIndex() }
+    // Virtualised list window: compose one page of incident cards at a
+    // time; changing the filter starts again from the first page.
+    var visibleCount by remember(query, minimumSeverity) {
+        mutableStateOf(LogTriage.DEFAULT_PAGE_SIZE)
+    }
     LaunchedEffect(Unit) {
         while (true) {
             delay(2_000)
             snapshot = store.snapshot
             // Forget ack/silence for fingerprints that left the stream.
             desk.prune(
-                LogTriage.triage(snapshot.logs, store.nowMinute)
+                pruneIndex.update(snapshot.logs, store.nowMinute)
                     .map { it.fingerprint }.toSet(),
             )
         }
@@ -688,7 +698,16 @@ fun LogWindow(store: OpsStore) {
     val filter = LogTriage.LogFilter(query = query, minimumSeverity = minimumSeverity)
     val filtered = LogTriage.filter(snapshot.logs, filter)
     val counts = LogTriage.severityCounts(snapshot.logs)
-    val incidents = LogTriage.triage(filtered, store.nowMinute)
+    // Keyed on the slice identity, so ack/silence recompositions reuse the
+    // clustered result (and its update stats) instead of re-diffing.
+    val incidents = remember(snapshot.logs, query, minimumSeverity, store.nowMinute) {
+        logIndex.update(
+            LogTriage.filter(snapshot.logs, filter),
+            store.nowMinute,
+        )
+    }
+    val indexStats = logIndex.lastStats
+    val incidentPage = LogTriage.page(incidents, offset = 0, limit = visibleCount)
     // Reading deskVersion subscribes this window to ack/silence transitions
     // so they recompose it; "need attention" counts firing incidents only.
     val deskTick = deskVersion
@@ -699,7 +718,9 @@ fun LogWindow(store: OpsStore) {
         settings = store.accessibility,
         subtitle = "${filtered.size} of ${snapshot.logs.size} log lines collapsed to " +
             "${incidents.size} incidents · ${summary.needAttention} need attention · " +
-            "${summary.acknowledged} acked · ${summary.silenced} silenced",
+            "${summary.acknowledged} acked · ${summary.silenced} silenced · " +
+            "index +${indexStats.addedLines}/-${indexStats.removedLines} lines, " +
+            "${indexStats.clustersTouched}/${indexStats.clustersTotal} clusters touched",
     ) {
         val colors = LocalRoomColors.current
         OutlinedTextField(
@@ -747,7 +768,14 @@ fun LogWindow(store: OpsStore) {
             )
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(incidents) { incident ->
+            // Stable fingerprint keys let Compose reuse card state as
+            // scores re-sort incidents between polls; only the current
+            // page is composed, however deep the storm clusters.
+            items(
+                incidentPage.items,
+                key = { it.fingerprint },
+                contentType = { "incident" },
+            ) { incident ->
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.panel),
                     shape = RoundedCornerShape(16.dp),
@@ -806,6 +834,21 @@ fun LogWindow(store: OpsStore) {
                                 }) { Text("Reopen") }
                             }
                         }
+                    }
+                }
+            }
+            if (incidentPage.hasMore) {
+                item(key = "show-more", contentType = "show-more") {
+                    Button(
+                        onClick = { visibleCount += LogTriage.DEFAULT_PAGE_SIZE },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = Accessibility.MIN_TARGET_DP.dp),
+                    ) {
+                        Text(
+                            "Show more incidents " +
+                                "(${incidentPage.shownThrough} of ${incidentPage.total} shown)",
+                        )
                     }
                 }
             }
